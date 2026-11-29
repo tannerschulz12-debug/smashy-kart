@@ -303,7 +303,7 @@
           <button id="btn-prev-car" class="stage-step-btn" type="button" aria-label="Previous Vehicle">
             <svg class="ui-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
           </button>
-          <button id="home-car-name" class="stage-car-name" type="button" data-open-modal="garage-modal" title="Tap to Open Garage">Getaway Coupe</button>
+          <button id="home-car-name" class="stage-car-name" type="button" data-open-editor="garage" data-open-modal="garage-modal" title="Tap to Open Vehicle Studio">Getaway Coupe</button>
           <button id="btn-next-car" class="stage-step-btn" type="button" aria-label="Next Vehicle">
             <svg class="ui-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
           </button>
@@ -315,7 +315,7 @@
           <button type="button" class="mode-pill" data-mode="runner">On Foot</button>
         </div>
 
-        <div id="home-cop-perk-badge" class="cop-perk-badge hidden">🚁 Flies + 🎯 2s Missiles</div>
+        <button id="home-cop-perk-badge" class="cop-perk-badge hidden" type="button" data-open-editor="garage:cops" data-open-modal="garage-modal" title="Tap to Tune Cop Cars">🚁 Flies + 🎯 2s Missiles</button>
 
         <button id="btn-cycle-biome" class="stage-biome-btn" type="button" title="Switch Map Theme">🏙️ City</button>
         <span id="home-loadout-summary" class="sr-only">Getaway Coupe · Sunny Metro City · All 9 Items</span>
@@ -360,22 +360,22 @@
           <span class="ws-title">Faces &amp; Cops</span>
         </button>
 
-        <button class="workshop-btn" type="button" data-open-modal="garage-modal">
+        <button class="workshop-btn" type="button" data-open-editor="garage" data-open-modal="garage-modal">
           <svg class="ws-svg" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 14.5l2-5.5h14l2 5.5v4H3v-4z" />
             <circle cx="7" cy="18.5" r="2" />
             <circle cx="17" cy="18.5" r="2" />
             <path d="M6.5 9l1.5-3h8l1.5 3" />
           </svg>
-          <span class="ws-title">12 Cars &amp; Tune</span>
+          <span class="ws-title">Cars &amp; Cops</span>
         </button>
 
-        <button class="workshop-btn" type="button" data-open-modal="world-modal">
+        <button class="workshop-btn" type="button" data-open-editor="world:world" data-open-modal="world-modal">
           <svg class="ws-svg" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 2.5l8.5 4.8v9.4L12 21.5l-8.5-4.8V7.3L12 2.5z" />
             <path d="M10.4 9.5a2 2 0 113.1 1.7c-.8.5-1.5 1-1.5 2M12 16.2h.01" />
           </svg>
-          <span class="ws-title">World &amp; ? Items</span>
+          <span class="ws-title">World &amp; Items</span>
         </button>
 
         <button class="workshop-btn" type="button" data-open-modal="sound-modal">
@@ -442,161 +442,190 @@
 
   <!-- ======================== PARTY LOBBY MODAL ======================== -->
   <div id="lobby-modal" class="modal-backdrop hidden">
-    <div class="modal-panel wide">
-      <div class="modal-header">
-        <h2>Party Chase Lobby</h2>
-        <button class="close-modal-btn" type="button" data-close-lobby="true">✕</button>
+    <div class="modal-panel wide editor-panel">
+      <div class="modal-header editor-header">
+        <div class="editor-header-top">
+          <h2>Party Chase Lobby</h2>
+          <button class="close-modal-btn" type="button" data-close-lobby="true" aria-label="Close Lobby">✕</button>
+        </div>
+        <nav class="editor-nav-pills" aria-label="Studio Navigation">
+          <button type="button" class="editor-nav-pill" data-open-editor="garage:racers" data-open-modal="garage-modal">🏎️ Racers</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="garage:cops" data-open-modal="garage-modal">🚔 Cop Cars</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="world:world" data-open-modal="world-modal">🌍 World</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="world:abilities" data-open-modal="world-modal">🎁 Abilities</button>
+          <button type="button" class="editor-nav-pill active" data-open-editor="lobby" data-open-modal="lobby-modal">👑 Lobby</button>
+        </nav>
       </div>
 
-      <!-- Step A: Create or Join Room -->
-      <div id="lobby-entry" class="lobby-entry">
-        <div class="lobby-split">
-          <div class="lobby-box highlight">
-            <h3>Start a Room</h3>
-            <p>Creates a 4-letter code and QR code for up to 16 friends to scan on their phones.</p>
-            <button id="btn-create-room" class="arcade-btn gold full" type="button">Create Party Room</button>
-          </div>
-          <div class="lobby-box">
-            <h3>Join Friends' Room</h3>
-            <p>Type the 4-letter room code shown on the host's screen.</p>
-            <div class="join-code-row">
-              <input id="join-code-input" class="code-input" type="text" maxlength="6" placeholder="ABCD" autocapitalize="characters" />
-              <button id="btn-join-room" class="arcade-btn cyan" type="button">Join</button>
+      <div class="editor-body">
+        <!-- Step A: Create or Join Room -->
+        <div id="lobby-entry" class="lobby-entry">
+          <div class="lobby-split">
+            <div class="lobby-box highlight">
+              <h3>Start a Room</h3>
+              <p>Creates a 4-letter code and QR code for up to 16 friends to scan on their phones.</p>
+              <button id="btn-create-room" class="arcade-btn gold full" type="button">Create Party Room</button>
             </div>
-          </div>
-        </div>
-        <div id="lobby-status" class="lobby-status-banner hidden"></div>
-        <div id="lobby-error" class="error-banner hidden"></div>
-      </div>
-
-      <!-- Step B: Inside Live Room -->
-      <div id="lobby-room" class="lobby-room hidden">
-        <div class="room-invite-strip">
-          <div id="room-qr-box" class="room-qr-box" aria-label="Scan with phone camera to join"></div>
-          <div class="room-invite-info">
-            <div class="room-code-head-row">
-              <div class="room-code-pill">ROOM CODE: <strong id="room-code-display">----</strong></div>
-              <span id="lobby-conn-pill" class="lobby-conn-pill online">🟢 Live on Internet</span>
-            </div>
-            <p class="invite-help">Scan this QR code with a phone camera or text the link to up to 16 friends anywhere:</p>
-            <div class="invite-link-row">
-              <input id="room-share-url" class="share-url-input" type="text" readonly />
-              <button id="btn-copy-link" class="arcade-btn small cyan" type="button">Copy Link</button>
-              <button id="btn-native-share" class="arcade-btn small gold" type="button">Share</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Quick Loadout & Team Switcher right inside Lobby -->
-        <div class="lobby-self-strip">
-          <span>Your Team:</span>
-          <div class="role-pills compact" id="lobby-role-pills" role="group" aria-label="Your Party Team">
-            <button type="button" class="role-pill active" data-role="runner">🏎️ Runner</button>
-            <button type="button" class="role-pill cop-pill" data-role="cop">🚔 Police</button>
-          </div>
-          <div class="mode-pills compact" id="lobby-mode-pills">
-            <button type="button" class="mode-pill active" data-mode="car_driver">On a Car</button>
-            <button type="button" class="mode-pill" data-mode="photo_car">Look Like a Car</button>
-            <button type="button" class="mode-pill" data-mode="runner">Just Myself</button>
-          </div>
-          <div class="cop-unit-pills compact hidden" id="lobby-cop-pills" role="group" aria-label="Select Police Unit">
-            <button type="button" class="cop-unit-pill" data-cop-veh="cop_cruiser">🚔 Cruiser</button>
-            <button type="button" class="cop-unit-pill" data-cop-veh="cop_swat">🛡️ SWAT</button>
-            <button type="button" class="cop-unit-pill active" data-cop-veh="cop_heli">🚁 Heli</button>
-            <button type="button" class="cop-unit-pill" data-cop-veh="cop_tank">🪖 Tank</button>
-          </div>
-          <button id="btn-lobby-photo" class="arcade-btn small" type="button" data-open-modal="people-modal">Change Photo</button>
-          <button id="btn-lobby-car" class="arcade-btn small" type="button" data-open-modal="garage-modal">Pick Vehicle</button>
-          <button id="btn-lobby-settings" class="arcade-btn small cyan" type="button" data-open-modal="settings-modal">My Settings</button>
-        </div>
-
-        <!-- Lobby Manager Full Control Panel (Host Only) -->
-        <div id="host-manager-panel" class="host-manager-panel hidden">
-          <div class="manager-header">
-            <strong>👑 Lobby Manager Controls (Applies to All Players)</strong>
-            <div class="manager-header-actions">
-              <button id="btn-host-lobby-sounds" class="arcade-btn small gold" type="button" data-open-modal="sound-modal">🎙️ Lobby Sounds</button>
-              <button class="arcade-btn small cyan" type="button" data-open-modal="world-modal">Edit ? Items &amp; Map</button>
-            </div>
-          </div>
-
-          <!-- One-Tap Universal Presets -->
-          <div class="preset-row" id="host-preset-btns">
-            <button type="button" class="preset-pill" data-preset="fair">⚖️ Fair Equal Stats</button>
-            <button type="button" class="preset-pill" data-preset="same_car">🚗 Same Car Race</button>
-            <button type="button" class="preset-pill" data-preset="all_foot">🏃 Everyone On Foot</button>
-            <button type="button" class="preset-pill" data-preset="turbo">🔥 135% Turbo Chaos</button>
-          </div>
-
-          <!-- Universal Speed & Map Quick Buttons -->
-          <div class="universal-quick-grid">
-            <div class="uq-group">
-              <span class="uq-label">Everyone's Speed</span>
-              <div class="seg-row tight" id="host-univ-speed">
-                <button type="button" class="seg-btn" data-uspeed="0.85">85%</button>
-                <button type="button" class="seg-btn active" data-uspeed="1">100%</button>
-                <button type="button" class="seg-btn" data-uspeed="1.25">125%</button>
-                <button type="button" class="seg-btn" data-uspeed="1.45">145%</button>
+            <div class="lobby-box">
+              <h3>Join Friends' Room</h3>
+              <p>Type the 4-letter room code shown on the host's screen.</p>
+              <div class="join-code-row">
+                <input id="join-code-input" class="code-input" type="text" maxlength="6" placeholder="ABCD" autocapitalize="characters" />
+                <button id="btn-join-room" class="arcade-btn cyan" type="button">Join</button>
               </div>
             </div>
-            <div class="uq-group">
-              <span class="uq-label">Map &amp; Cops</span>
-              <div class="seg-row tight" id="host-univ-map">
-                <button type="button" class="seg-btn active" data-ubiome="city">🏙️ City</button>
-                <button type="button" class="seg-btn" data-ubiome="desert">🌵 Desert</button>
-                <button type="button" class="seg-btn" data-ubiome="snow">❄️ Snow</button>
+          </div>
+          <div id="lobby-status" class="lobby-status-banner hidden"></div>
+          <div id="lobby-error" class="error-banner hidden"></div>
+        </div>
+
+        <!-- Step B: Inside Live Room -->
+        <div id="lobby-room" class="lobby-room hidden">
+          <div class="room-invite-strip">
+            <div id="room-qr-box" class="room-qr-box" aria-label="Scan with phone camera to join"></div>
+            <div class="room-invite-info">
+              <div class="room-code-head-row">
+                <div class="room-code-pill">ROOM CODE: <strong id="room-code-display">----</strong></div>
+                <span id="lobby-conn-pill" class="lobby-conn-pill online">🟢 Live on Internet</span>
+              </div>
+              <p class="invite-help">Scan this QR code with a phone camera or text the link to up to 16 friends anywhere:</p>
+              <div class="invite-link-row">
+                <input id="room-share-url" class="share-url-input" type="text" readonly />
+                <button id="btn-copy-link" class="arcade-btn small cyan" type="button">Copy Link</button>
+                <button id="btn-native-share" class="arcade-btn small gold" type="button">Share</button>
               </div>
             </div>
           </div>
 
-          <!-- Guest Permission & AI Police Switches -->
-          <div class="perm-switches">
-            <label class="switch-row highlight-switch">
-              <input id="perm-ai-cops" type="checkbox" checked />
-              <span><strong>🚔 AI Police Chasing Players (ON / OFF)</strong> — Turn OFF so zero computer police spawn (pure friends PvP or Human Cops vs. Runners!)</span>
-            </label>
-            <label class="switch-row highlight-switch">
-              <input id="perm-allow-cops" type="checkbox" checked />
-              <span><strong>Allow Players to Play as Police</strong> (Helicopter / Tank / SWAT / Cruiser)</span>
-            </label>
-            <label class="switch-row highlight-switch instant-reload-switch">
-              <input id="perm-instant-cop-reload" type="checkbox" />
-              <span><strong>🚀 Instant Heli &amp; Tank Missile Reload</strong> — Heli &amp; Tank shoot missiles as fast as you tap (no 2s cooldown)</span>
-            </label>
-            <label class="switch-row highlight-switch">
-              <input id="perm-share-sounds" type="checkbox" checked />
-              <span><strong>🔊 Share My Custom Voices &amp; Sounds With Everyone</strong> (Everyone in this lobby hears the screams, horns &amp; crashes YOU recorded)</span>
-            </label>
-            <label class="switch-row">
-              <input id="perm-lock-stats" type="checkbox" checked />
-              <span><strong>Lock Equal Speed &amp; Weight</strong> (Stops anyone from boosting their own car's speed or size)</span>
-            </label>
-            <label class="switch-row">
-              <input id="perm-allow-car" type="checkbox" checked />
-              <span>Allow guests to pick different cars (uncheck so everyone uses YOUR car)</span>
-            </label>
-            <label class="switch-row">
-              <input id="perm-allow-mode" type="checkbox" checked />
-              <span>Allow guests to pick runner style (uncheck so everyone uses YOUR mode)</span>
-            </label>
-            <label class="switch-row">
-              <input id="perm-allow-photos" type="checkbox" checked />
-              <span>Allow custom uploaded photos</span>
-            </label>
+          <!-- Quick Loadout & Team Switcher right inside Lobby -->
+          <div class="lobby-self-strip">
+            <span>Your Team:</span>
+            <div class="role-pills compact" id="lobby-role-pills" role="group" aria-label="Your Party Team">
+              <button type="button" class="role-pill active" data-role="runner">🏎️ Runner</button>
+              <button type="button" class="role-pill cop-pill" data-role="cop">🚔 Police</button>
+            </div>
+            <div class="mode-pills compact" id="lobby-mode-pills">
+              <button type="button" class="mode-pill active" data-mode="car_driver">On a Car</button>
+              <button type="button" class="mode-pill" data-mode="photo_car">Look Like a Car</button>
+              <button type="button" class="mode-pill" data-mode="runner">Just Myself</button>
+            </div>
+            <div class="cop-unit-pills compact hidden" id="lobby-cop-pills" role="group" aria-label="Select Police Unit">
+              <button type="button" class="cop-unit-pill" data-cop-veh="cop_cruiser">🚔 Cruiser</button>
+              <button type="button" class="cop-unit-pill" data-cop-veh="cop_swat">🛡️ SWAT</button>
+              <button type="button" class="cop-unit-pill active" data-cop-veh="cop_heli">🚁 Heli</button>
+              <button type="button" class="cop-unit-pill" data-cop-veh="cop_tank">🪖 Tank</button>
+            </div>
+            <button id="btn-lobby-photo" class="arcade-btn small" type="button" data-open-modal="people-modal">Change Photo</button>
+            <button id="btn-lobby-car" class="arcade-btn small" type="button" data-open-editor="garage" data-open-modal="garage-modal">Pick Vehicle</button>
+            <button id="btn-lobby-settings" class="arcade-btn small cyan" type="button" data-open-modal="settings-modal">My Settings</button>
           </div>
+
+          <!-- Lobby Manager Full Control Panel (Host Only) -->
+          <div id="host-manager-panel" class="host-manager-panel hidden">
+            <div class="manager-header">
+              <strong>👑 Lobby Manager Controls (Applies to All Players)</strong>
+              <div class="manager-header-actions">
+                <button id="btn-host-lobby-sounds" class="arcade-btn small gold" type="button" data-open-modal="sound-modal">🎙️ Lobby Sounds</button>
+              </div>
+            </div>
+
+            <!-- Quick Studio Launch Bar -->
+            <div class="host-studio-links">
+              <button type="button" class="arcade-btn small cyan" data-open-editor="garage:racers" data-open-modal="garage-modal">🏎️ Tune Racers</button>
+              <button type="button" class="arcade-btn small cyan" data-open-editor="garage:cops" data-open-modal="garage-modal">🚔 Tune Cop Cars</button>
+              <button type="button" class="arcade-btn small cyan" data-open-editor="world:world" data-open-modal="world-modal">🌍 World &amp; Buildings</button>
+              <button type="button" class="arcade-btn small cyan" data-open-editor="world:abilities" data-open-modal="world-modal">🎁 Abilities &amp; Items</button>
+            </div>
+
+            <!-- One-Tap Universal Presets -->
+            <div class="preset-row" id="host-preset-btns">
+              <button type="button" class="preset-pill" data-preset="fair">⚖️ Fair Equal Stats</button>
+              <button type="button" class="preset-pill" data-preset="same_car">🚗 Same Car Race</button>
+              <button type="button" class="preset-pill" data-preset="all_foot">🏃 Everyone On Foot</button>
+              <button type="button" class="preset-pill" data-preset="turbo">🔥 135% Turbo Chaos</button>
+            </div>
+
+            <!-- Universal Speed & Map Quick Buttons -->
+            <div class="universal-quick-grid">
+              <div class="uq-group">
+                <span class="uq-label">Everyone's Speed</span>
+                <div class="seg-row tight" id="host-univ-speed">
+                  <button type="button" class="seg-btn" data-uspeed="0.85">85%</button>
+                  <button type="button" class="seg-btn active" data-uspeed="1">100%</button>
+                  <button type="button" class="seg-btn" data-uspeed="1.25">125%</button>
+                  <button type="button" class="seg-btn" data-uspeed="1.45">145%</button>
+                </div>
+              </div>
+              <div class="uq-group">
+                <span class="uq-label">Map &amp; Cops</span>
+                <div class="seg-row tight" id="host-univ-map">
+                  <button type="button" class="seg-btn active" data-ubiome="city">🏙️ City</button>
+                  <button type="button" class="seg-btn" data-ubiome="desert">🌵 Desert</button>
+                  <button type="button" class="seg-btn" data-ubiome="snow">❄️ Snow</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Active Rules Summary Chips -->
+            <div id="host-active-rules-chips" class="guest-rule-chips"></div>
+
+            <!-- Guest Permission & AI Police Switches -->
+            <div class="perm-switches">
+              <label class="switch-row highlight-switch">
+                <input id="perm-ai-cops" type="checkbox" checked />
+                <span><strong>🚔 AI Police Chasing Players (ON / OFF)</strong> — Turn OFF so zero computer police spawn (pure friends PvP or Human Cops vs. Runners!)</span>
+              </label>
+              <label class="switch-row highlight-switch">
+                <input id="perm-civilian-only-ai" type="checkbox" />
+                <span><strong>🚗 Civilian-Only AI Mode</strong> — Removes AI police &amp; AI outlaw racers; civilian traffic &amp; human players only</span>
+              </label>
+              <label class="switch-row highlight-switch">
+                <input id="perm-destructible-buildings" type="checkbox" />
+                <span><strong>🏚️ Destructible Buildings</strong> — Hits &amp; explosions damage and break buildings until round restart</span>
+              </label>
+              <label class="switch-row highlight-switch">
+                <input id="perm-allow-cops" type="checkbox" checked />
+                <span><strong>Allow Players to Play as Police</strong> (Helicopter / Tank / SWAT / Cruiser)</span>
+              </label>
+              <label class="switch-row highlight-switch instant-reload-switch">
+                <input id="perm-instant-cop-reload" type="checkbox" />
+                <span><strong>🚀 Instant Heli &amp; Tank Missile Reload</strong> — Heli &amp; Tank shoot missiles as fast as you tap (no 2s cooldown)</span>
+              </label>
+              <label class="switch-row highlight-switch">
+                <input id="perm-share-sounds" type="checkbox" checked />
+                <span><strong>🔊 Share My Custom Voices &amp; Sounds With Everyone</strong> (Everyone in this lobby hears the screams, horns &amp; crashes YOU recorded)</span>
+              </label>
+              <label class="switch-row">
+                <input id="perm-lock-stats" type="checkbox" checked />
+                <span><strong>Lock Equal Speed &amp; Weight</strong> (Stops anyone from boosting their own car's speed or size)</span>
+              </label>
+              <label class="switch-row">
+                <input id="perm-allow-car" type="checkbox" checked />
+                <span>Allow guests to pick different cars (uncheck so everyone uses YOUR car)</span>
+              </label>
+              <label class="switch-row">
+                <input id="perm-allow-mode" type="checkbox" checked />
+                <span>Allow guests to pick runner style (uncheck so everyone uses YOUR mode)</span>
+              </label>
+              <label class="switch-row">
+                <input id="perm-allow-photos" type="checkbox" checked />
+                <span>Allow custom uploaded photos</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Read-only Rules Summary Banner (Shown to Guests joining Lobby) -->
+          <div id="guest-rules-banner" class="guest-rules-banner hidden"></div>
+
+          <div class="roster-heading">Players Queued Up (<span id="lobby-player-count">1</span>/16) — Crash Into Each Other &amp; Last Longest!</div>
+          <div id="lobby-roster" class="lobby-roster"></div>
         </div>
+      </div>
 
-        <!-- Read-only Rules Summary Banner (Shown to Guests joining Lobby) -->
-        <div id="guest-rules-banner" class="guest-rules-banner hidden"></div>
-
-        <div class="roster-heading">Players Queued Up (<span id="lobby-player-count">1</span>/16) — Crash Into Each Other &amp; Last Longest!</div>
-        <div id="lobby-roster" class="lobby-roster"></div>
-
-        <div class="lobby-footer">
-          <button id="btn-leave-room" class="arcade-btn dark" type="button">Leave Lobby</button>
-          <button id="btn-toggle-ready" class="arcade-btn cyan" type="button">I'm Ready!</button>
-          <button id="btn-host-start" class="arcade-btn gold" type="button">START PARTY CHASE!</button>
-        </div>
+      <div id="lobby-footer" class="editor-footer lobby-footer hidden">
+        <button id="btn-leave-room" class="arcade-btn dark" type="button">Leave Lobby</button>
+        <button id="btn-toggle-ready" class="arcade-btn cyan" type="button">I'm Ready!</button>
+        <button id="btn-host-start" class="arcade-btn gold" type="button">START PARTY CHASE!</button>
       </div>
     </div>
   </div>
@@ -649,19 +678,19 @@
             </div>
           </div>
           <div class="slider-row">
-            <label>Zoom <span id="val-photo-zoom">1.0x</span></label>
+            <label for="rng-photo-zoom">Zoom <span id="val-photo-zoom">1.0x</span></label>
             <input id="rng-photo-zoom" type="range" min="0.7" max="2.6" step="0.05" value="1.1" />
           </div>
           <div class="slider-row">
-            <label>Move Left / Right</label>
+            <label for="rng-photo-x">Move Left / Right</label>
             <input id="rng-photo-x" type="range" min="-100" max="100" step="1" value="0" />
           </div>
           <div class="slider-row">
-            <label>Move Up / Down</label>
+            <label for="rng-photo-y">Move Up / Down</label>
             <input id="rng-photo-y" type="range" min="-100" max="100" step="1" value="0" />
           </div>
           <div class="slider-row" id="tolerance-row">
-            <label>Background Erase Strength <span id="val-photo-tol">38</span></label>
+            <label for="rng-photo-tol">Background Erase Strength <span id="val-photo-tol">38</span></label>
             <input id="rng-photo-tol" type="range" min="8" max="90" step="2" value="38" />
           </div>
           <label class="switch-row">
@@ -679,198 +708,428 @@
 
   <!-- ======================== GARAGE MODAL ======================== -->
   <div id="garage-modal" class="modal-backdrop hidden">
-    <div class="modal-panel wide">
-      <div class="modal-header">
-        <h2>Custom Garage &amp; Tuning</h2>
-        <button class="close-modal-btn" type="button" data-close-modal="garage-modal">Done</button>
+    <div class="modal-panel wide editor-panel">
+      <div class="modal-header editor-header">
+        <div class="editor-header-top">
+          <h2>Vehicle &amp; Tuning Studio</h2>
+          <button class="close-modal-btn" type="button" data-close-modal="garage-modal">Done</button>
+        </div>
+        <nav class="editor-nav-pills" aria-label="Studio Navigation">
+          <button type="button" class="editor-nav-pill active" data-open-editor="garage:racers" data-open-modal="garage-modal">🏎️ Racers</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="garage:cops" data-open-modal="garage-modal">🚔 Cop Cars</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="world:world" data-open-modal="world-modal">🌍 World</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="world:abilities" data-open-modal="world-modal">🎁 Abilities</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="lobby" data-open-modal="lobby-modal">👑 Lobby</button>
+        </nav>
       </div>
 
-      <div class="garage-section">
-        <h3>Choose Your Team</h3>
-        <div class="team-cards-row" id="garage-role-cards">
-          <button type="button" class="mode-card active" data-role="runner">
-            <strong>🏎️ Getaway Runner</strong>
-            <span>Drive 12 custom getaway vehicles or sprint on foot</span>
-          </button>
-          <button type="button" class="mode-card cop-team-card" data-role="cop">
-            <strong>🚔 Play as Police Officer</strong>
-            <span>Fly the Attack Helicopter or drive the Tank, SWAT &amp; Interceptor</span>
-          </button>
+      <div class="editor-body">
+        <div id="garage-guest-lock-note" class="guest-rules-banner hidden">
+          🔒 Connected as Party Guest — Locked vehicle options or tuning sliders are controlled by the Lobby Host!
+        </div>
+
+        <div class="editor-card">
+          <div class="editor-card-head">
+            <span class="settings-heading">Choose Your Team</span>
+            <span class="settings-shortcut-hint">Browse tabs freely — tap a team or vehicle to switch</span>
+          </div>
+          <div class="team-cards-row" id="garage-role-cards">
+            <button type="button" class="mode-card active" data-role="runner">
+              <strong>🏎️ Getaway Runner</strong>
+              <span>Drive 12 custom getaway vehicles or sprint on foot</span>
+            </button>
+            <button type="button" class="mode-card cop-team-card" data-role="cop">
+              <strong>🚔 Play as Police Officer</strong>
+              <span>Fly the Attack Helicopter or drive the Tank, SWAT &amp; Interceptor</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="garage-tabs" class="editor-tabs two-tabs" role="tablist" aria-label="Vehicle Editor Tabs">
+          <button id="tab-garage-racers" type="button" class="editor-tab active" data-gtab="racers" role="tab" aria-selected="true">🏎️ Racers (12)</button>
+          <button id="tab-garage-cops" type="button" class="editor-tab" data-gtab="cops" role="tab" aria-selected="false">🚔 Cop Cars (4)</button>
+        </div>
+
+        <!-- PANE 1: RACERS -->
+        <div class="editor-tab-pane" data-gtab-pane="racers">
+          <div id="garage-runner-mode-section" class="editor-card">
+            <span class="settings-heading">Getaway Runner Style (Locked In When Round Starts)</span>
+            <div class="mode-cards-row" id="garage-mode-cards">
+              <button type="button" class="mode-card active" data-mode="car_driver">
+                <strong>On a Car</strong>
+                <span>Your photo pops out the roof of any car below</span>
+              </button>
+              <button type="button" class="mode-card" data-mode="photo_car">
+                <strong>Look Like a Car</strong>
+                <span>Your photo IS the 3D rolling car body on wheels</span>
+              </button>
+              <button type="button" class="mode-card" data-mode="runner">
+                <strong>Just Myself</strong>
+                <span>Sprint away from police cars on your own two feet</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="garage-runner-cars-section" class="editor-card">
+            <div class="editor-card-head">
+              <span class="settings-heading">12 Getaway Vehicles</span>
+              <span class="settings-shortcut-hint">Bars reflect Team + Override tuning</span>
+            </div>
+            <div id="vehicle-grid" class="vehicle-grid"></div>
+          </div>
+
+          <div class="editor-card">
+            <span class="settings-heading">Paint &amp; Colors</span>
+            <div class="color-picker-row">
+              <label>Body Paint <input id="inp-primary-color" type="color" value="#ef4444" /></label>
+              <label>Racing Stripe <input id="inp-accent-color" type="color" value="#fef08a" /></label>
+            </div>
+            <div class="QuickSwatches" id="paint-swatches"></div>
+          </div>
+
+          <div class="settings-grid-two">
+            <div id="racers-team-tuning-card" class="editor-card">
+              <div class="editor-card-head">
+                <span class="settings-heading">Team-Wide Racers Tuning</span>
+                <button id="btn-reset-garage" class="arcade-btn small dark" type="button">↺ Reset Racers</button>
+              </div>
+              <p class="card-helper">Applies across all 12 Getaway Racers unless overridden on the right.</p>
+              <div class="preset-row garage-presets" id="garage-preset-btns">
+                <button type="button" class="preset-pill active" data-gpreset="balanced">⚖️ Balanced</button>
+                <button type="button" class="preset-pill" data-gpreset="drift">💨 Drift Pro</button>
+                <button type="button" class="preset-pill" data-gpreset="speed">🚀 Speed Demon</button>
+                <button type="button" class="preset-pill" data-gpreset="tank">🦏 Heavy Tank</button>
+              </div>
+              <div class="slider-row">
+                <label for="rng-speed-mult">Top Speed <span id="val-speed-mult">100%</span></label>
+                <input id="rng-speed-mult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-drift-mult">Drift &amp; Turning <span id="val-drift-mult">100%</span></label>
+                <input id="rng-drift-mult" type="range" min="0.5" max="1.8" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-mass-mult">Smash Weight <span id="val-mass-mult">100%</span></label>
+                <input id="rng-mass-mult" type="range" min="0.5" max="2.5" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-scale-mult">Character / Car Size <span id="val-scale-mult">100%</span></label>
+                <input id="rng-scale-mult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-racer-hp-mult">Health / Armor <span id="val-racer-hp-mult">100%</span></label>
+                <input id="rng-racer-hp-mult" type="range" min="0.4" max="3.0" step="0.05" value="1.0" />
+              </div>
+            </div>
+
+            <div id="racer-override-card" class="editor-card highlight-card">
+              <div class="editor-card-head">
+                <span class="settings-heading">Per-Vehicle Racer Override</span>
+                <span id="racer-override-status" class="settings-shortcut-hint">Inheriting Team</span>
+              </div>
+              <label class="sub-field-label" for="sel-racer-override">Select Racer Vehicle to Customize</label>
+              <select id="sel-racer-override" class="editor-select"></select>
+              <div class="slider-row">
+                <label for="rng-racer-ov-speed">Top Speed <span id="val-racer-ov-speed">100%</span></label>
+                <input id="rng-racer-ov-speed" data-racer-ov-key="speedMult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-racer-ov-drift">Drift &amp; Turning <span id="val-racer-ov-drift">100%</span></label>
+                <input id="rng-racer-ov-drift" data-racer-ov-key="driftMult" type="range" min="0.5" max="1.8" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-racer-ov-mass">Smash Weight <span id="val-racer-ov-mass">100%</span></label>
+                <input id="rng-racer-ov-mass" data-racer-ov-key="massMult" type="range" min="0.5" max="2.5" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-racer-ov-scale">Character / Car Size <span id="val-racer-ov-scale">100%</span></label>
+                <input id="rng-racer-ov-scale" data-racer-ov-key="scaleMult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-racer-ov-hp">Health / Armor <span id="val-racer-ov-hp">100%</span></label>
+                <input id="rng-racer-ov-hp" data-racer-ov-key="hpMult" type="range" min="0.4" max="3.0" step="0.05" value="1.0" />
+              </div>
+              <button id="btn-reset-racer-override" class="arcade-btn small dark" type="button">↺ Reset This Car to Team</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- PANE 2: COP CARS -->
+        <div class="editor-tab-pane hidden" data-gtab-pane="cops">
+          <div id="cop-tuning-scope-note" class="cop-scope-banner">
+            <strong>🚔 Human Cop Cars Only:</strong> Settings on this tab apply to human players driving Cop Cars (Tank, Attack Helicopter, SWAT Truck, Police Interceptor). Computer-controlled AI police remain controlled by <strong>World → Cop Craziness</strong>.
+          </div>
+
+          <div id="garage-cop-section" class="editor-card cop-accent-card">
+            <div class="section-bar compact-bar">
+              <h3>🚔 Police Precinct Fleet (Tap Any Unit to Play as Cop)</h3>
+              <span id="fleet-missile-hint-pill" class="fleet-hint-pill">🎯 2.0s Soft-Tracking Missiles on Heli &amp; Tank</span>
+            </div>
+            <label class="switch-row instant-reload-switch" for="chk-garage-instant-reload">
+              <input id="chk-garage-instant-reload" type="checkbox" />
+              <span class="ai-cops-switch-copy">
+                <strong>🚀 Instant Heli &amp; Tank Missile Reload (ON / OFF)</strong>
+                <span id="lbl-garage-instant-reload" class="instant-reload-sub">OFF — 2.0s Missile Cooldown (Turn ON to shoot as fast as you tap!)</span>
+              </span>
+            </label>
+            <div id="cop-vehicle-grid" class="cop-vehicle-grid"></div>
+          </div>
+
+          <div class="settings-grid-two">
+            <div id="cops-team-tuning-card" class="editor-card cop-accent-card">
+              <div class="editor-card-head">
+                <span class="settings-heading">Team-Wide Cop Cars Tuning</span>
+                <button id="btn-reset-cop-team" class="arcade-btn small dark" type="button">↺ Reset Cop Team</button>
+              </div>
+              <p class="card-helper">Applies across all 4 human-driven Cop Cars unless overridden per vehicle.</p>
+              <div class="slider-row">
+                <label for="rng-cop-speed-mult">Top Speed <span id="val-cop-speed-mult">100%</span></label>
+                <input id="rng-cop-speed-mult" data-cop-team-key="speedMult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-drift-mult">Drift &amp; Turning <span id="val-cop-drift-mult">100%</span></label>
+                <input id="rng-cop-drift-mult" data-cop-team-key="driftMult" type="range" min="0.5" max="1.8" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-mass-mult">Smash Weight <span id="val-cop-mass-mult">100%</span></label>
+                <input id="rng-cop-mass-mult" data-cop-team-key="massMult" type="range" min="0.5" max="2.5" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-scale-mult">Character / Car Size <span id="val-cop-scale-mult">100%</span></label>
+                <input id="rng-cop-scale-mult" data-cop-team-key="scaleMult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-hp-mult">Health / Armor <span id="val-cop-hp-mult">100%</span></label>
+                <input id="rng-cop-hp-mult" data-cop-team-key="hpMult" type="range" min="0.4" max="3.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-missile-reload">Cop Missile Reload Time <span id="val-cop-missile-reload">2.0s</span></label>
+                <input id="rng-cop-missile-reload" data-cop-team-key="missileReloadSec" type="range" min="0.0" max="6.0" step="0.1" value="2.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-missile-speed">Cop Missile Speed <span id="val-cop-missile-speed">100%</span></label>
+                <input id="rng-cop-missile-speed" data-cop-team-key="missileSpeedMult" type="range" min="0.5" max="2.2" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-missile-homing">Cop Missile Homing Tracking <span id="val-cop-missile-homing">100%</span></label>
+                <input id="rng-cop-missile-homing" data-cop-team-key="missileHomingMult" type="range" min="0.0" max="2.5" step="0.05" value="1.0" />
+              </div>
+            </div>
+
+            <div id="cop-override-card" class="editor-card highlight-card">
+              <div class="editor-card-head">
+                <span class="settings-heading">Per-Vehicle Cop Car Override</span>
+                <span id="cop-override-status" class="settings-shortcut-hint">Inheriting Cop Team</span>
+              </div>
+              <label class="sub-field-label" for="sel-cop-override">Select Cop Car to Customize</label>
+              <select id="sel-cop-override" class="editor-select"></select>
+              <div class="slider-row">
+                <label for="rng-cop-ov-speed">Top Speed <span id="val-cop-ov-speed">100%</span></label>
+                <input id="rng-cop-ov-speed" data-cop-ov-key="speedMult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-ov-drift">Drift &amp; Turning <span id="val-cop-ov-drift">100%</span></label>
+                <input id="rng-cop-ov-drift" data-cop-ov-key="driftMult" type="range" min="0.5" max="1.8" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-ov-mass">Smash Weight <span id="val-cop-ov-mass">100%</span></label>
+                <input id="rng-cop-ov-mass" data-cop-ov-key="massMult" type="range" min="0.5" max="2.5" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-ov-scale">Character / Car Size <span id="val-cop-ov-scale">100%</span></label>
+                <input id="rng-cop-ov-scale" data-cop-ov-key="scaleMult" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-ov-hp">Health / Armor <span id="val-cop-ov-hp">100%</span></label>
+                <input id="rng-cop-ov-hp" data-cop-ov-key="hpMult" type="range" min="0.4" max="3.0" step="0.05" value="1.0" />
+              </div>
+              <p id="cop-ov-missile-note" class="card-helper hidden">ℹ️ Cruiser &amp; SWAT use Siren Surge; missile overrides apply to Attack Helicopter &amp; Tank.</p>
+              <div class="slider-row">
+                <label for="rng-cop-ov-missile-reload">Cop Missile Reload Time <span id="val-cop-ov-missile-reload">2.0s</span></label>
+                <input id="rng-cop-ov-missile-reload" data-cop-ov-key="missileReloadSec" type="range" min="0.0" max="6.0" step="0.1" value="2.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-ov-missile-speed">Cop Missile Speed <span id="val-cop-ov-missile-speed">100%</span></label>
+                <input id="rng-cop-ov-missile-speed" data-cop-ov-key="missileSpeedMult" type="range" min="0.5" max="2.2" step="0.05" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-cop-ov-missile-homing">Cop Missile Homing Tracking <span id="val-cop-ov-missile-homing">100%</span></label>
+                <input id="rng-cop-ov-missile-homing" data-cop-ov-key="missileHomingMult" type="range" min="0.0" max="2.5" step="0.05" value="1.0" />
+              </div>
+              <button id="btn-reset-cop-override" class="arcade-btn small dark" type="button">↺ Reset This Cop Car to Team</button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div id="garage-cop-section" class="garage-section cop-fleet-section">
-        <div class="section-bar compact-bar">
-          <h3>🚔 Police Precinct Fleet (Tap Any Unit to Play as Cop)</h3>
-          <span id="fleet-missile-hint-pill" class="fleet-hint-pill">🎯 2.0s Soft-Tracking Missiles on Heli &amp; Tank</span>
-        </div>
-        <label class="switch-row instant-reload-switch" for="chk-garage-instant-reload" style="margin-bottom:8px">
-          <input id="chk-garage-instant-reload" type="checkbox" />
-          <span class="ai-cops-switch-copy">
-            <strong>🚀 Instant Heli &amp; Tank Missile Reload (ON / OFF)</strong>
-            <span id="lbl-garage-instant-reload" class="instant-reload-sub">OFF — 2.0s Missile Cooldown (Turn ON to shoot as fast as you tap!)</span>
-          </span>
-        </label>
-        <div id="cop-vehicle-grid" class="cop-vehicle-grid"></div>
-      </div>
-
-      <div id="garage-runner-mode-section" class="garage-section">
-        <h3>Getaway Runner Style (Locked In When Round Starts)</h3>
-        <div class="mode-cards-row" id="garage-mode-cards">
-          <button type="button" class="mode-card active" data-mode="car_driver">
-            <strong>On a Car</strong>
-            <span>Your photo pops out the roof of any car below</span>
-          </button>
-          <button type="button" class="mode-card" data-mode="photo_car">
-            <strong>Look Like a Car</strong>
-            <span>Your photo IS the 3D rolling car body on wheels</span>
-          </button>
-          <button type="button" class="mode-card" data-mode="runner">
-            <strong>Just Myself</strong>
-            <span>Sprint away from police cars on your own two feet</span>
-          </button>
-        </div>
-      </div>
-
-      <div id="garage-runner-cars-section" class="garage-section">
-        <h3>12 Getaway Vehicles</h3>
-        <div id="vehicle-grid" class="vehicle-grid"></div>
-      </div>
-
-      <div class="garage-split">
-        <div class="garage-col">
-          <h3>Paint &amp; Colors</h3>
-          <div class="color-picker-row">
-            <label>Body Paint <input id="inp-primary-color" type="color" value="#ef4444" /></label>
-            <label>Racing Stripe <input id="inp-accent-color" type="color" value="#fef08a" /></label>
-          </div>
-          <div class="QuickSwatches" id="paint-swatches"></div>
-        </div>
-
-        <div class="garage-col">
-          <h3>Live Performance Sliders</h3>
-          <div class="preset-row garage-presets" id="garage-preset-btns">
-            <button type="button" class="preset-pill active" data-gpreset="balanced">⚖️ Balanced</button>
-            <button type="button" class="preset-pill" data-gpreset="drift">💨 Drift Pro</button>
-            <button type="button" class="preset-pill" data-gpreset="speed">🚀 Speed Demon</button>
-            <button type="button" class="preset-pill" data-gpreset="tank">🦏 Heavy Tank</button>
-          </div>
-          <div class="slider-row">
-            <label>Top Speed <span id="val-speed-mult">100%</span></label>
-            <input id="rng-speed-mult" type="range" min="0.65" max="1.6" step="0.05" value="1.0" />
-          </div>
-          <div class="slider-row">
-            <label>Drift &amp; Turning <span id="val-drift-mult">100%</span></label>
-            <input id="rng-drift-mult" type="range" min="0.65" max="1.6" step="0.05" value="1.0" />
-          </div>
-          <div class="slider-row">
-            <label>Smash Weight <span id="val-mass-mult">100%</span></label>
-            <input id="rng-mass-mult" type="range" min="0.65" max="1.8" step="0.05" value="1.0" />
-          </div>
-          <div class="slider-row">
-            <label>Character / Car Size <span id="val-scale-mult">100%</span></label>
-            <input id="rng-scale-mult" type="range" min="0.7" max="1.65" step="0.05" value="1.0" />
-          </div>
-          <button id="btn-reset-garage" class="arcade-btn small dark" type="button">Reset Default Stats</button>
-        </div>
+      <div class="editor-footer">
+        <span id="garage-footer-hint" class="card-helper">Changes save automatically and sync to Party Guests when hosting.</span>
+        <button class="arcade-btn small gold" type="button" data-close-modal="garage-modal">✓ Save &amp; Close</button>
       </div>
     </div>
   </div>
 
   <!-- ======================== WORLD & MARIO KART ITEMS MODAL ======================== -->
   <div id="world-modal" class="modal-backdrop hidden">
-    <div class="modal-panel wide world-modal-panel">
-      <div class="modal-header">
-        <h2>World Settings &amp; Mario Kart Item Mixer</h2>
-        <button class="close-modal-btn" type="button" data-close-modal="world-modal">Done</button>
+    <div class="modal-panel wide world-modal-panel editor-panel">
+      <div class="modal-header editor-header">
+        <div class="editor-header-top">
+          <h2>World, Buildings &amp; Abilities Studio</h2>
+          <button class="close-modal-btn" type="button" data-close-modal="world-modal">Done</button>
+        </div>
+        <nav class="editor-nav-pills" aria-label="Studio Navigation">
+          <button type="button" class="editor-nav-pill" data-open-editor="garage:racers" data-open-modal="garage-modal">🏎️ Racers</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="garage:cops" data-open-modal="garage-modal">🚔 Cop Cars</button>
+          <button type="button" class="editor-nav-pill active" data-open-editor="world:world" data-open-modal="world-modal">🌍 World</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="world:abilities" data-open-modal="world-modal">🎁 Abilities</button>
+          <button type="button" class="editor-nav-pill" data-open-editor="lobby" data-open-modal="lobby-modal">👑 Lobby</button>
+        </nav>
       </div>
 
-      <div id="world-guest-lock-note" class="guest-rules-banner hidden">
-        🔒 Connected as Party Guest — Map &amp; Ability Drop Rates are controlled by the Lobby Host!
-      </div>
+      <div class="editor-body">
+        <div id="world-guest-lock-note" class="guest-rules-banner hidden">
+          🔒 Connected as Party Guest — World, Buildings, Ability Tuning &amp; Drop Rates are controlled by the Lobby Host!
+        </div>
 
-      <div class="garage-split world-modal-split">
-        <div class="garage-col">
-          <h3>Map Theme (Huge 4,800x4,800 World)</h3>
-          <div class="seg-row" id="biome-btns">
-            <button type="button" class="seg-btn active" data-biome="city">🏙️ Metro City</button>
-            <button type="button" class="seg-btn" data-biome="desert">🌵 Desert Canyon</button>
-            <button type="button" class="seg-btn" data-biome="snow">❄️ Alpine Snow</button>
-          </div>
+        <div id="world-tabs" class="editor-tabs two-tabs" role="tablist" aria-label="World & Abilities Tabs">
+          <button id="tab-world-rules" type="button" class="editor-tab active" data-wtab="world" role="tab" aria-selected="true">🌍 World &amp; Buildings</button>
+          <button id="tab-world-abilities" type="button" class="editor-tab" data-wtab="abilities" role="tab" aria-selected="false">🎁 Abilities &amp; Items</button>
+        </div>
 
-          <label class="switch-row ai-cops-world-switch" for="chk-ai-cops">
-            <input id="chk-ai-cops" type="checkbox" checked />
-            <span class="ai-cops-switch-copy">
-              <strong>🚔 AI Police Chasing You (ON / OFF)</strong>
-              <small id="lbl-ai-cops-state" class="ai-cops-sub">ON — 5-Star Police Pursuit</small>
-            </span>
-          </label>
-
-          <label class="switch-row instant-reload-switch" for="chk-instant-cop-reload">
-            <input id="chk-instant-cop-reload" type="checkbox" />
-            <span class="ai-cops-switch-copy">
-              <strong>🚀 Instant Heli &amp; Tank Missile Reload (ON / OFF)</strong>
-              <span id="lbl-instant-cop-reload" class="instant-reload-sub">OFF — 2.0s Missile Cooldown</span>
-            </span>
-          </label>
-
-          <div id="ai-cop-sliders-wrap" class="ai-cop-sliders-wrap">
-            <div class="slider-row">
-              <label for="rng-cop-intensity">Cop Craziness <span id="val-cop-intensity">Normal (100%)</span></label>
-              <input id="rng-cop-intensity" type="range" min="0.5" max="1.7" step="0.1" value="1.0" />
+        <!-- PANE 1: WORLD & BUILDINGS -->
+        <div class="editor-tab-pane" data-wtab-pane="world">
+          <div class="settings-grid-two">
+            <div class="editor-card">
+              <span class="settings-heading">Map Theme &amp; Spawns (4,800x4,800 World)</span>
+              <div class="seg-row" id="biome-btns">
+                <button type="button" class="seg-btn active" data-biome="city">🏙️ Metro City</button>
+                <button type="button" class="seg-btn" data-biome="desert">🌵 Red Canyon</button>
+                <button type="button" class="seg-btn" data-biome="snow">❄️ Snow Peak</button>
+              </div>
+              <div class="slider-row">
+                <label for="rng-box-density">Rainbow ? Box Drop Rate <span id="val-box-density">120%</span></label>
+                <input id="rng-box-density" type="range" min="0.1" max="5.0" step="0.1" value="1.2" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-sugar-rate">Sugar 3x Box Spawn Rate <span id="val-sugar-rate">100%</span></label>
+                <input id="rng-sugar-rate" type="range" min="0" max="5.0" step="0.1" value="1.0" />
+              </div>
+              <div class="slider-row">
+                <label for="rng-gravity">Jump Gravity <span id="val-gravity">Normal</span></label>
+                <input id="rng-gravity" type="range" min="0.4" max="1.6" step="0.05" value="1.0" />
+              </div>
+              <div class="settings-footer-row">
+                <span class="card-helper">Camera &amp; touch controls live in Personal Settings.</span>
+                <button type="button" class="arcade-btn small cyan" data-open-modal="settings-modal">⚙️ Personal Settings</button>
+              </div>
             </div>
-            <div class="slider-row">
-              <label for="rng-start-stars">Starting Wanted Stars <span id="val-start-stars">1 ★</span></label>
-              <input id="rng-start-stars" type="range" min="1" max="5" step="1" value="1" />
-            </div>
-          </div>
-          <div class="slider-row">
-            <label for="rng-box-density">Rainbow ? Box Drop Rate <span id="val-box-density">120%</span></label>
-            <input id="rng-box-density" type="range" min="0.1" max="5.0" step="0.1" value="1.2" />
-          </div>
-          <div class="slider-row">
-            <label for="rng-sugar-rate">Sugar 3x Box Spawn Rate <span id="val-sugar-rate">100%</span></label>
-            <input id="rng-sugar-rate" type="range" min="0" max="5.0" step="0.1" value="1.0" />
-          </div>
-          <div class="slider-row">
-            <label for="rng-gravity">Jump Gravity <span id="val-gravity">Normal</span></label>
-            <input id="rng-gravity" type="range" min="0.55" max="1.3" step="0.05" value="1.0" />
-          </div>
 
-          <div class="control-group">
-            <label>Camera View</label>
-            <div class="seg-row" id="camera-mode-btns">
-              <button type="button" class="seg-btn active" data-cam="smashy">Smashy Overhead</button>
-              <button type="button" class="seg-btn" data-cam="chase">Behind Chase</button>
-              <button type="button" class="seg-btn" data-cam="pov">Hood POV</button>
-            </div>
-          </div>
+            <div class="editor-pane-stack">
+              <div class="editor-card">
+                <span class="settings-heading">AI Traffic &amp; Police</span>
+                <label class="switch-row ai-cops-world-switch" for="chk-ai-cops">
+                  <input id="chk-ai-cops" type="checkbox" checked />
+                  <span class="ai-cops-switch-copy">
+                    <strong>🚔 AI Police Chasing You (ON / OFF)</strong>
+                    <small id="lbl-ai-cops-state" class="ai-cops-sub">ON — 5-Star Police Pursuit</small>
+                  </span>
+                </label>
 
-          <div class="control-group">
-            <label>Phone Steering Style</label>
-            <div class="seg-row" id="touch-style-btns">
-              <button type="button" class="seg-btn active" data-touch="split">Buttons + Split</button>
-              <button type="button" class="seg-btn" data-touch="buttons">Buttons Only</button>
-              <button type="button" class="seg-btn" data-touch="joystick">Thumb Joystick</button>
+                <label class="switch-row instant-reload-switch" for="chk-civilian-only-ai">
+                  <input id="chk-civilian-only-ai" type="checkbox" />
+                  <span class="ai-cops-switch-copy">
+                    <strong>🚗 Civilian-Only AI Mode (ON / OFF)</strong>
+                    <small id="lbl-civilian-only-ai" class="instant-reload-sub">OFF — AI cops &amp; outlaws enabled normally</small>
+                  </span>
+                </label>
+
+                <div id="ai-cop-sliders-wrap" class="ai-cop-sliders-wrap">
+                  <div class="slider-row">
+                    <label for="rng-cop-intensity">Cop Craziness <span id="val-cop-intensity">Normal (100%)</span></label>
+                    <input id="rng-cop-intensity" type="range" min="0.4" max="2.0" step="0.1" value="1.0" />
+                  </div>
+                  <div class="slider-row">
+                    <label for="rng-start-stars">Starting Wanted Stars <span id="val-start-stars">1 ★</span></label>
+                    <input id="rng-start-stars" type="range" min="1" max="5" step="1" value="1" />
+                  </div>
+                </div>
+              </div>
+
+              <div id="destructible-buildings-card" class="editor-card highlight-card">
+                <span class="settings-heading">Destructible Buildings</span>
+                <label class="switch-row instant-reload-switch" for="chk-destructible-buildings">
+                  <input id="chk-destructible-buildings" type="checkbox" />
+                  <span class="ai-cops-switch-copy">
+                    <strong>🏚️ Destructible Buildings (ON / OFF)</strong>
+                    <small id="lbl-destructible-buildings" class="instant-reload-sub">OFF — Buildings are solid until turned ON</small>
+                  </span>
+                </label>
+                <div id="destructible-slider-wrap" class="destructible-slider-wrap is-off">
+                  <div class="slider-row">
+                    <label for="rng-building-destruction">Building Destruction Sensitivity <span id="val-building-destruction">100% — Standard</span></label>
+                    <input id="rng-building-destruction" type="range" min="0.25" max="3.0" step="0.05" value="1.0" />
+                  </div>
+                  <div id="building-destruction-presets" class="ability-rate-presets" role="group" aria-label="Building Destruction Presets">
+                    <button type="button" class="rate-preset-chip" data-destruct-preset="0.4">🧱 Light Damage (40%)</button>
+                    <button type="button" class="rate-preset-chip active" data-destruct-preset="1.0">🏚️ Standard (100%)</button>
+                    <button type="button" class="rate-preset-chip" data-destruct-preset="2.5">💥 Full Demolition (250%)</button>
+                  </div>
+                  <p class="card-helper">Destroyed buildings collapse into driveable rubble and stay rubble until the round restarts.</p>
+                </div>
+              </div>
             </div>
           </div>
         </div>
 
-        <div class="garage-col mixer-col">
-          <div class="mixer-col-head">
-            <h3>Mario Kart ? Box Ability Drop Odds</h3>
-            <span class="mixer-range-pill">0.1% – 1000%</span>
+        <!-- PANE 2: ABILITIES & ITEMS -->
+        <div class="editor-tab-pane hidden" data-wtab-pane="abilities">
+          <div class="editor-card cop-accent-card">
+            <div class="editor-card-head">
+              <span class="settings-heading">Cop Missile Fire Rate &amp; Active Flight</span>
+              <span id="cop-missile-unlimited-badge" class="ab-unlimited-pill">♾️ Unlimited Active Missiles: ON (No Cap)</span>
+            </div>
+            <label class="switch-row instant-reload-switch" for="chk-instant-cop-reload">
+              <input id="chk-instant-cop-reload" type="checkbox" />
+              <span class="ai-cops-switch-copy">
+                <strong>🚀 Instant Heli &amp; Tank Missile Reload (ON / OFF)</strong>
+                <span id="lbl-instant-cop-reload" class="instant-reload-sub">OFF — 2.0s Missile Cooldown</span>
+              </span>
+            </label>
+            <p class="card-helper">Cop missiles have no active-flight limit so rapid taps never delete mid-air missiles. Use the Cop Missiles card below or Cop Cars tab to tune speed, homing, blast radius, and reload time.</p>
           </div>
-          <div id="ability-rate-presets" class="ability-rate-presets" role="group" aria-label="Ability Drop Rate Quick Presets">
-            <button type="button" class="rate-preset-chip nuke-preset" data-rpreset="nuke1000">☢️ 1000% Nuke Chaos</button>
-            <button type="button" class="rate-preset-chip" data-rpreset="default">↺ Reset 100%</button>
-            <button type="button" class="rate-preset-chip" data-rpreset="equal">⚖️ Exact Equal %</button>
-            <button type="button" class="rate-preset-chip" data-rpreset="boost500">🔥 All 500%</button>
-            <button type="button" class="rate-preset-chip" data-rpreset="rpg1000">🚀 1000% RPG / 0.1% Rest</button>
-            <button type="button" class="rate-preset-chip" data-rpreset="sugar1000">🍭 1000% Sugar</button>
+
+          <div id="ability-tuning-section" class="editor-card">
+            <div class="editor-card-head">
+              <div>
+                <span class="settings-heading">Editable Projectiles, Shockwaves &amp; Power-Ups</span>
+                <p class="card-helper">Customize speed, homing tracking, blast radius, power, and duration across all 9 main abilities.</p>
+              </div>
+              <button id="btn-reset-ability-tuning" class="arcade-btn small dark" type="button">↺ Reset All Abilities</button>
+            </div>
+            <div id="ability-tuning-grid" class="ability-tuning-grid"></div>
           </div>
-          <div id="ability-mixer-grid" class="ability-mixer-grid"></div>
+
+          <div class="editor-card">
+            <div class="mixer-col-head">
+              <h3>Mario Kart ? Box Ability Drop Odds</h3>
+              <span class="mixer-range-pill">0.1% – 1000%</span>
+            </div>
+            <div id="ability-rate-presets" class="ability-rate-presets" role="group" aria-label="Ability Drop Rate Quick Presets">
+              <button type="button" class="rate-preset-chip nuke-preset" data-rpreset="nuke1000">☢️ 1000% Nuke Chaos</button>
+              <button type="button" class="rate-preset-chip" data-rpreset="default">↺ Reset 100%</button>
+              <button type="button" class="rate-preset-chip" data-rpreset="equal">⚖️ Exact Equal %</button>
+              <button type="button" class="rate-preset-chip" data-rpreset="boost500">🔥 All 500%</button>
+              <button type="button" class="rate-preset-chip" data-rpreset="rpg1000">🚀 1000% RPG / 0.1% Rest</button>
+              <button type="button" class="rate-preset-chip" data-rpreset="sugar1000">🍭 1000% Sugar</button>
+            </div>
+            <div id="ability-mixer-grid" class="ability-mixer-grid"></div>
+          </div>
         </div>
+      </div>
+
+      <div class="editor-footer">
+        <span id="world-footer-hint" class="card-helper">Host settings sync live to all players in the Party Lobby.</span>
+        <button class="arcade-btn small gold" type="button" data-close-modal="world-modal">✓ Save &amp; Close</button>
       </div>
     </div>
   </div>
@@ -884,10 +1143,10 @@
       </div>
 
       <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Personal Settings Tabs">
-        <button type="button" class="settings-tab active" data-stab="camera" role="tab">Camera &amp; Display</button>
-        <button type="button" class="settings-tab" data-stab="controls" role="tab">Controls &amp; Claw HUD</button>
-        <button type="button" class="settings-tab" data-stab="keyboard" role="tab">Mac / PC Keybinds</button>
-        <button type="button" class="settings-tab" data-stab="audio" role="tab">Audio &amp; Voice</button>
+        <button type="button" class="settings-tab active" data-stab="camera" role="tab" aria-selected="true">Camera &amp; Display</button>
+        <button type="button" class="settings-tab" data-stab="controls" role="tab" aria-selected="false">Controls &amp; Claw HUD</button>
+        <button type="button" class="settings-tab" data-stab="keyboard" role="tab" aria-selected="false">Mac / PC Keybinds</button>
+        <button type="button" class="settings-tab" data-stab="audio" role="tab" aria-selected="false">Audio &amp; Voice</button>
       </div>
 
       <!-- TAB 1: Camera & Display -->
@@ -1086,7 +1345,7 @@
       <p class="modal-lead">Record your own screams, laughs, or sirens (or upload a quick phone clip) for each game moment!</p>
       <div id="sound-lobby-banner" class="sound-lobby-banner hidden"></div>
       <div class="slider-row">
-        <label>Master Game Volume <span id="val-volume">85%</span></label>
+        <label for="rng-volume">Master Game Volume <span id="val-volume">85%</span></label>
         <input id="rng-volume" type="range" min="0" max="1" step="0.05" value="0.85" />
       </div>
       <div id="sound-slots-list" class="sound-slots-list"></div>

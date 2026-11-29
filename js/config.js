@@ -596,20 +596,1000 @@ export function computeAbilityDropOdds(enabledItems = {}, itemWeights = {}, opti
   return odds;
 }
 
+export const VALID_RACER_VEHICLE_IDS = Object.freeze(VEHICLES.map((v) => v.id));
+export const VALID_COP_VEHICLE_IDS = Object.freeze(COP_VEHICLES.map((c) => c.id));
+export const ROOM_ABILITY_IDS = Object.freeze(ABILITIES.map((a) => a.id));
+
+const RACER_VEHICLE_ID_SET = new Set(VALID_RACER_VEHICLE_IDS);
+const COP_VEHICLE_ID_SET = new Set(VALID_COP_VEHICLE_IDS);
+const VALID_BIOME_SET = new Set(Object.keys(BIOMES));
+const VALID_CHAR_MODE_SET = new Set(CHARACTER_MODES.map((m) => m.id));
+
+export const BUILDING_DESTRUCTION_BOUNDS = Object.freeze({
+  min: 0.25,
+  max: 3.0,
+  step: 0.05,
+  default: 1.0,
+});
+
+export const VEHICLE_TUNING_BOUNDS = Object.freeze({
+  speedMult: Object.freeze({ min: 0.5, max: 2.0, step: 0.05, default: 1.0, label: "Top Speed", unit: "%" }),
+  driftMult: Object.freeze({ min: 0.5, max: 1.8, step: 0.05, default: 1.0, label: "Drift & Turning", unit: "%" }),
+  massMult: Object.freeze({ min: 0.5, max: 2.5, step: 0.05, default: 1.0, label: "Smash Weight", unit: "%" }),
+  scaleMult: Object.freeze({ min: 0.5, max: 2.0, step: 0.05, default: 1.0, label: "Character / Car Size", unit: "%" }),
+  hpMult: Object.freeze({ min: 0.4, max: 3.0, step: 0.05, default: 1.0, label: "Health / Armor", unit: "%" }),
+  missileReloadSec: Object.freeze({ min: 0.0, max: 6.0, step: 0.1, default: 2.0, label: "Cop Missile Reload Time", unit: "s" }),
+  missileSpeedMult: Object.freeze({ min: 0.5, max: 2.2, step: 0.05, default: 1.0, label: "Cop Missile Speed", unit: "%" }),
+  missileHomingMult: Object.freeze({ min: 0.0, max: 2.5, step: 0.05, default: 1.0, label: "Cop Missile Homing Tracking", unit: "%" }),
+});
+
+export const RACER_TUNING_KEYS = Object.freeze(["speedMult", "driftMult", "massMult", "scaleMult", "hpMult"]);
+export const COP_TUNING_KEYS = Object.freeze([
+  "speedMult",
+  "driftMult",
+  "massMult",
+  "scaleMult",
+  "hpMult",
+  "missileReloadSec",
+  "missileSpeedMult",
+  "missileHomingMult",
+]);
+
+const ABILITY_FIELD_BOUNDS = Object.freeze({
+  speedMult: Object.freeze({ min: 0.5, max: 2.5, step: 0.05, default: 1.0, label: "Speed", unit: "%" }),
+  homingMult: Object.freeze({ min: 0.0, max: 3.0, step: 0.05, default: 1.0, label: "Homing Strength", unit: "%" }),
+  radiusMult: Object.freeze({ min: 0.4, max: 2.5, step: 0.05, default: 1.0, label: "Blast / Shockwave Radius", unit: "%" }),
+  powerMult: Object.freeze({ min: 0.4, max: 3.0, step: 0.05, default: 1.0, label: "Blast / Knockback Power", unit: "%" }),
+  durationMult: Object.freeze({ min: 0.4, max: 2.5, step: 0.05, default: 1.0, label: "Duration", unit: "%" }),
+  fuseMult: Object.freeze({ min: 0.3, max: 2.5, step: 0.05, default: 1.0, label: "Fuse Time", unit: "%" }),
+  countdownMult: Object.freeze({ min: 0.4, max: 2.5, step: 0.05, default: 1.0, label: "Countdown Timer", unit: "%" }),
+  scaleMult: Object.freeze({ min: 0.6, max: 2.0, step: 0.05, default: 1.0, label: "Giant Size", unit: "%" }),
+  reloadSec: Object.freeze({ min: 0.0, max: 6.0, step: 0.1, default: 2.0, label: "Reload Time", unit: "s" }),
+});
+
+export const ABILITY_TUNING_DEFS = Object.freeze({
+  cop_missile: Object.freeze({
+    label: "Cop Missiles",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      homingMult: ABILITY_FIELD_BOUNDS.homingMult,
+      radiusMult: ABILITY_FIELD_BOUNDS.radiusMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      reloadSec: ABILITY_FIELD_BOUNDS.reloadSec,
+    }),
+    baselines: Object.freeze({ speed: 104, turnRate: 1.15, blastRadius: 5.8, damage: 36, reloadSec: 2.0 }),
+  }),
+  homing_rocket: Object.freeze({
+    label: "Twin-Rocket RPG",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      homingMult: ABILITY_FIELD_BOUNDS.homingMult,
+      radiusMult: ABILITY_FIELD_BOUNDS.radiusMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+    }),
+    baselines: Object.freeze({ speed: 104, turnRate: 7.2, blastRadius: 9.5, maxPlayerDamage: 22 }),
+  }),
+  super_horn: Object.freeze({
+    label: "Super Shockwave Horn",
+    fields: Object.freeze({
+      radiusMult: ABILITY_FIELD_BOUNDS.radiusMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      durationMult: ABILITY_FIELD_BOUNDS.durationMult,
+    }),
+    baselines: Object.freeze({ maxRadius: 20.0, copForce: 58, visualSec: 0.55 }),
+  }),
+  bomb_toss: Object.freeze({
+    label: "Bob-omb Lob",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      radiusMult: ABILITY_FIELD_BOUNDS.radiusMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      fuseMult: ABILITY_FIELD_BOUNDS.fuseMult,
+    }),
+    baselines: Object.freeze({ lobHorizBase: 27.5, bvy: 16.5, blastRadius: 13.0, fuseSec: 1.4 }),
+  }),
+  tactical_nuke: Object.freeze({
+    label: "Tactical Nuke",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      radiusMult: ABILITY_FIELD_BOUNDS.radiusMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      countdownMult: ABILITY_FIELD_BOUNDS.countdownMult,
+    }),
+    baselines: Object.freeze({ countdownSec: 5.0, blastRadius: 65, copRadius: 75, collateralDamage: 55 }),
+  }),
+  lightning_zap: Object.freeze({
+    label: "Thunder Shrinking Bolt",
+    fields: Object.freeze({
+      radiusMult: ABILITY_FIELD_BOUNDS.radiusMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      durationMult: ABILITY_FIELD_BOUNDS.durationMult,
+    }),
+    baselines: Object.freeze({ zapRadius: 75, speedDamp: 0.52, copDur: 6.5, playerDur: 6.0 }),
+  }),
+  sugar_rush: Object.freeze({
+    label: "3x Sugar Rush",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      durationMult: ABILITY_FIELD_BOUNDS.durationMult,
+    }),
+    baselines: Object.freeze({ speedFactor: 2.35, fling: 48, durationSec: 4.5 }),
+  }),
+  star_power: Object.freeze({
+    label: "Rainbow Star Power",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      durationMult: ABILITY_FIELD_BOUNDS.durationMult,
+    }),
+    baselines: Object.freeze({ speedFactor: 1.32, fling: 42, durationSec: 8.0 }),
+  }),
+  mega_giant: Object.freeze({
+    label: "Mega Giant Growth",
+    fields: Object.freeze({
+      speedMult: ABILITY_FIELD_BOUNDS.speedMult,
+      scaleMult: ABILITY_FIELD_BOUNDS.scaleMult,
+      powerMult: ABILITY_FIELD_BOUNDS.powerMult,
+      durationMult: ABILITY_FIELD_BOUNDS.durationMult,
+    }),
+    baselines: Object.freeze({ speedFactor: 1.14, scaleFactor: 2.3, fling: 42, durationSec: 9.0 }),
+  }),
+});
+
+export const ABILITY_TUNING_IDS = Object.freeze(Object.keys(ABILITY_TUNING_DEFS));
+
+function isPlainObject(val) {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function readFiniteNumber(val) {
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function clampRound(val, min, max, fallback, decimals = 2) {
+  const num = readFiniteNumber(val);
+  if (num === null) return fallback;
+  const clamped = Math.max(min, Math.min(max, num));
+  const factor = Math.pow(10, decimals);
+  return Math.round(clamped * factor) / factor;
+}
+
+function parseStrictBool(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return undefined;
+  }
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    if (s === "true" || s === "1" || s === "yes" || s === "on") return true;
+    if (s === "false" || s === "0" || s === "no" || s === "off") return false;
+  }
+  return undefined;
+}
+
+function readBoolWithFallback(pat, cur, key, defaultVal) {
+  let curVal = defaultVal;
+  if (isPlainObject(cur) && Object.hasOwn(cur, key)) {
+    const b = parseStrictBool(cur[key]);
+    if (b !== undefined) {
+      curVal = b;
+    }
+  }
+  if (isPlainObject(pat) && Object.hasOwn(pat, key)) {
+    const b = parseStrictBool(pat[key]);
+    if (b !== undefined) return b;
+  }
+  return curVal;
+}
+
+function clonePerVehicleMap(perVeh) {
+  const out = {};
+  if (!isPlainObject(perVeh)) return out;
+  for (const [id, entry] of Object.entries(perVeh)) {
+    if (isPlainObject(entry)) {
+      out[id] = { ...entry };
+    }
+  }
+  return out;
+}
+
+export function createDefaultVehicleTuning() {
+  return {
+    racers: {
+      team: {
+        speedMult: 1.0,
+        driftMult: 1.0,
+        massMult: 1.0,
+        scaleMult: 1.0,
+        hpMult: 1.0,
+      },
+      perVehicle: {},
+    },
+    cops: {
+      team: {
+        speedMult: 1.0,
+        driftMult: 1.0,
+        massMult: 1.0,
+        scaleMult: 1.0,
+        hpMult: 1.0,
+        missileReloadSec: 2.0,
+        missileSpeedMult: 1.0,
+        missileHomingMult: 1.0,
+      },
+      perVehicle: {},
+    },
+  };
+}
+
+function sanitizeVehicleBucket(srcBucket, baseBucket, roleKeys, validIds) {
+  const outTeam = { ...baseBucket.team };
+  if (isPlainObject(srcBucket) && Object.hasOwn(srcBucket, "team") && isPlainObject(srcBucket.team)) {
+    for (const key of roleKeys) {
+      if (Object.hasOwn(srcBucket.team, key)) {
+        const b = VEHICLE_TUNING_BOUNDS[key];
+        outTeam[key] = clampRound(srcBucket.team[key], b.min, b.max, outTeam[key], 2);
+      }
+    }
+  }
+
+  let outPer = {};
+  const hasPerProp = isPlainObject(srcBucket) && Object.hasOwn(srcBucket, "perVehicle");
+  if (!hasPerProp || srcBucket.perVehicle === undefined) {
+    outPer = clonePerVehicleMap(baseBucket.perVehicle);
+  } else if (srcBucket.perVehicle === null) {
+    outPer = {};
+  } else if (isPlainObject(srcBucket.perVehicle)) {
+    const srcPer = srcBucket.perVehicle;
+    for (const id of validIds) {
+      if (!Object.hasOwn(srcPer, id)) continue;
+      const srcEntry = srcPer[id];
+      if (!isPlainObject(srcEntry)) continue;
+      const cleanEntry = {};
+      for (const key of roleKeys) {
+        if (!Object.hasOwn(srcEntry, key)) continue;
+        const n = readFiniteNumber(srcEntry[key]);
+        if (n !== null) {
+          const b = VEHICLE_TUNING_BOUNDS[key];
+          cleanEntry[key] = clampRound(n, b.min, b.max, b.default, 2);
+        }
+      }
+      if (Object.keys(cleanEntry).length > 0) {
+        outPer[id] = cleanEntry;
+      }
+    }
+  } else {
+    outPer = clonePerVehicleMap(baseBucket.perVehicle);
+  }
+
+  return {
+    team: outTeam,
+    perVehicle: outPer,
+  };
+}
+
+function sanitizeVehicleTuningFromCleanBase(input, cleanBase) {
+  if (!isPlainObject(input)) {
+    return {
+      racers: {
+        team: { ...cleanBase.racers.team },
+        perVehicle: clonePerVehicleMap(cleanBase.racers.perVehicle),
+      },
+      cops: {
+        team: { ...cleanBase.cops.team },
+        perVehicle: clonePerVehicleMap(cleanBase.cops.perVehicle),
+      },
+    };
+  }
+  const srcRacers = Object.hasOwn(input, "racers") ? input.racers : undefined;
+  const srcCops = Object.hasOwn(input, "cops") ? input.cops : undefined;
+  return {
+    racers: sanitizeVehicleBucket(srcRacers, cleanBase.racers, RACER_TUNING_KEYS, VALID_RACER_VEHICLE_IDS),
+    cops: sanitizeVehicleBucket(srcCops, cleanBase.cops, COP_TUNING_KEYS, VALID_COP_VEHICLE_IDS),
+  };
+}
+
+export function sanitizeVehicleTuning(input, fallback) {
+  const defaults = createDefaultVehicleTuning();
+  const cleanBase = isPlainObject(fallback) ? sanitizeVehicleTuningFromCleanBase(fallback, defaults) : defaults;
+  return sanitizeVehicleTuningFromCleanBase(input, cleanBase);
+}
+
+function createDefaultSingleAbilityTuning(abId) {
+  const def = ABILITY_TUNING_DEFS[abId];
+  const entry = {};
+  for (const [k, fDef] of Object.entries(def.fields)) {
+    entry[k] = fDef.default;
+  }
+  if (abId === "cop_missile") {
+    entry.unlimitedActive = true;
+  }
+  return entry;
+}
+
+export function createDefaultAbilityTuning() {
+  const out = {};
+  for (const abId of ABILITY_TUNING_IDS) {
+    out[abId] = createDefaultSingleAbilityTuning(abId);
+  }
+  return out;
+}
+
+function sanitizeAbilityTuningFromCleanBase(input, cleanBase) {
+  const out = {};
+  for (const abId of ABILITY_TUNING_IDS) {
+    out[abId] = { ...cleanBase[abId] };
+  }
+  if (out.cop_missile && !Object.hasOwn(out.cop_missile, "unlimitedActive")) {
+    out.cop_missile.unlimitedActive = true;
+  }
+  if (!isPlainObject(input)) return out;
+
+  for (const abId of ABILITY_TUNING_IDS) {
+    if (!Object.hasOwn(input, abId)) continue;
+    const srcAb = input[abId];
+    if (srcAb === null) {
+      out[abId] = createDefaultSingleAbilityTuning(abId);
+      continue;
+    }
+    if (!isPlainObject(srcAb)) continue;
+    const fields = ABILITY_TUNING_DEFS[abId].fields;
+    for (const [fieldKey, fDef] of Object.entries(fields)) {
+      if (!Object.hasOwn(srcAb, fieldKey)) continue;
+      out[abId][fieldKey] = clampRound(srcAb[fieldKey], fDef.min, fDef.max, out[abId][fieldKey], 2);
+    }
+    if (abId === "cop_missile" && Object.hasOwn(srcAb, "unlimitedActive")) {
+      const b = parseStrictBool(srcAb.unlimitedActive);
+      if (b !== undefined) out[abId].unlimitedActive = b;
+    }
+  }
+  return out;
+}
+
+export function sanitizeAbilityTuning(input, fallback) {
+  const defaults = createDefaultAbilityTuning();
+  const cleanBase = isPlainObject(fallback) ? sanitizeAbilityTuningFromCleanBase(fallback, defaults) : defaults;
+  return sanitizeAbilityTuningFromCleanBase(input, cleanBase);
+}
+
+export function resolveEffectiveVehicleTuning(settings, role = "runner", vehicleId = null) {
+  const safeSettings = settings && typeof settings === "object" ? settings : {};
+  const isCop = role === "cop";
+  const vehId = isCop
+    ? (COP_VEHICLE_ID_SET.has(vehicleId)
+        ? vehicleId
+        : (COP_VEHICLE_ID_SET.has(safeSettings.copVehicleId) ? safeSettings.copVehicleId : "cop_heli"))
+    : (RACER_VEHICLE_ID_SET.has(vehicleId)
+        ? vehicleId
+        : (RACER_VEHICLE_ID_SET.has(safeSettings.vehicleId) ? safeSettings.vehicleId : "sedan"));
+
+  const vt = sanitizeVehicleTuning(safeSettings.vehicleTuning);
+  const bucket = isCop ? vt.cops : vt.racers;
+  const team = bucket.team;
+  const ov = Object.hasOwn(bucket.perVehicle, vehId) ? bucket.perVehicle[vehId] : null;
+
+  const inParty = Boolean(safeSettings.isParty);
+  const rules = isPlainObject(safeSettings.lobbyRules) ? safeSettings.lobbyRules : {};
+  const lockStats = rules.lockStats !== false;
+
+  const pickLegacy = (prop, ruleProp) => {
+    const localVal = readFiniteNumber(safeSettings[prop]);
+    const ruleVal = readFiniteNumber(rules[ruleProp]);
+    if (inParty && lockStats) {
+      if (ruleVal !== null) return ruleVal;
+      if (localVal !== null) return localVal;
+      return 1.0;
+    }
+    return localVal !== null ? localVal : 1.0;
+  };
+
+  const legacyMap = {
+    speedMult: pickLegacy("speedMult", "universalSpeedMult"),
+    driftMult: pickLegacy("driftMult", "universalDriftMult"),
+    massMult: pickLegacy("massMult", "universalMassMult"),
+    scaleMult: pickLegacy("scaleMult", "universalScaleMult"),
+  };
+
+  const resolved = {
+    speedMult: 1.0,
+    driftMult: 1.0,
+    accelMult: 1.0,
+    massMult: 1.0,
+    scaleMult: 1.0,
+    hpMult: 1.0,
+    missileReloadSec: 2.0,
+    missileSpeedMult: 1.0,
+    missileHomingMult: 1.0,
+  };
+
+  const keys = isCop ? COP_TUNING_KEYS : RACER_TUNING_KEYS;
+  for (const k of keys) {
+    const b = VEHICLE_TUNING_BOUNDS[k];
+    const hasOv = ov !== null && Object.hasOwn(ov, k);
+    if (hasOv) {
+      resolved[k] = ov[k];
+    } else if (
+      Object.hasOwn(legacyMap, k) &&
+      Math.abs(team[k] - b.default) < 1e-6 &&
+      Math.abs(legacyMap[k] - 1.0) > 1e-6
+    ) {
+      resolved[k] = clampRound(legacyMap[k], b.min, b.max, team[k], 2);
+    } else {
+      resolved[k] = team[k];
+    }
+  }
+
+  const rawAccel = readFiniteNumber(safeSettings.accelMult);
+  const hasSpeedOverride = (ov !== null && Object.hasOwn(ov, "speedMult")) || Math.abs(team.speedMult - 1.0) > 1e-6;
+  if (!hasSpeedOverride && !(inParty && lockStats) && rawAccel !== null && Math.abs(rawAccel - 1.0) > 1e-6) {
+    const sb = VEHICLE_TUNING_BOUNDS.speedMult;
+    resolved.accelMult = clampRound(rawAccel, sb.min, sb.max, resolved.speedMult, 2);
+  } else {
+    resolved.accelMult = resolved.speedMult;
+  }
+
+  if (isCop) {
+    const isMissileCop = vehId === "cop_heli" || vehId === "cop_tank";
+    if (safeSettings.instantCopMissileReload && isMissileCop) {
+      resolved.missileReloadSec = 0;
+    }
+  }
+
+  return resolved;
+}
+
+export function resolveEffectiveAbilityTuning(settings, abilityId, copVehicleId = null) {
+  const safeSettings = settings && typeof settings === "object" ? settings : {};
+  if (!Object.hasOwn(ABILITY_TUNING_DEFS, abilityId)) return {};
+
+  const abAll = sanitizeAbilityTuning(safeSettings.abilityTuning);
+  const resolved = { ...abAll[abilityId] };
+
+  if (abilityId === "cop_missile") {
+    const copVehId = COP_VEHICLE_ID_SET.has(copVehicleId)
+      ? copVehicleId
+      : (COP_VEHICLE_ID_SET.has(safeSettings.copVehicleId) ? safeSettings.copVehicleId : "cop_heli");
+    const copVehTuning = resolveEffectiveVehicleTuning(safeSettings, "cop", copVehId);
+    const vtRaw = sanitizeVehicleTuning(safeSettings.vehicleTuning);
+    const hasPerVehReload =
+      Object.hasOwn(vtRaw.cops.perVehicle, copVehId) &&
+      Object.hasOwn(vtRaw.cops.perVehicle[copVehId], "missileReloadSec");
+
+    resolved.speedMult = clampRound(resolved.speedMult * copVehTuning.missileSpeedMult, 0.25, 4.0, resolved.speedMult, 2);
+    resolved.homingMult = clampRound(resolved.homingMult * copVehTuning.missileHomingMult, 0.0, 4.0, resolved.homingMult, 2);
+
+    const isMissileCop = copVehId === "cop_heli" || copVehId === "cop_tank";
+    if (safeSettings.instantCopMissileReload && isMissileCop) {
+      resolved.reloadSec = 0;
+    } else if (hasPerVehReload) {
+      resolved.reloadSec = copVehTuning.missileReloadSec;
+    } else {
+      const copTeamReload = copVehTuning.missileReloadSec;
+      const abReload = resolved.reloadSec;
+      if (Math.abs(copTeamReload - 2.0) > 1e-6 && Math.abs(abReload - 2.0) > 1e-6) {
+        resolved.reloadSec = clampRound(copTeamReload * (abReload / 2.0), 0.0, 6.0, copTeamReload, 2);
+      } else if (Math.abs(copTeamReload - 2.0) > 1e-6) {
+        resolved.reloadSec = copTeamReload;
+      } else {
+        resolved.reloadSec = abReload;
+      }
+    }
+  }
+
+  return resolved;
+}
+
+export function createDefaultRoomSettings() {
+  const enabledItems = {};
+  for (const id of ROOM_ABILITY_IDS) enabledItems[id] = true;
+  return {
+    biome: "city",
+    aiCopsEnabled: true,
+    civilianOnlyAi: false,
+    destructibleBuildingsEnabled: false,
+    buildingDestructionLevel: BUILDING_DESTRUCTION_BOUNDS.default,
+    copIntensity: 1.0,
+    startStars: 1,
+    trafficDensity: 1.0,
+    itemBoxDensity: 1.2,
+    sugarBoxRate: 1.0,
+    nukeKillDoubleOdds: true,
+    instantCopMissileReload: false,
+    gravityMult: 1.0,
+    worldSeed: Math.floor(100000 + Math.random() * 900000),
+    enabledItems,
+    itemWeights: createDefaultItemWeights(),
+    vehicleTuning: createDefaultVehicleTuning(),
+    abilityTuning: createDefaultAbilityTuning(),
+    lobbyRules: {
+      lockStats: true,
+      allowCarChoice: true,
+      allowModeChoice: true,
+      allowCustomPhotos: true,
+      allowPlayerCops: true,
+      shareHostSounds: true,
+      universalSpeedMult: 1.0,
+      universalDriftMult: 1.0,
+      universalMassMult: 1.0,
+      universalScaleMult: 1.0,
+      universalVehicleId: "sedan",
+      universalCharacterMode: "car_driver",
+    },
+  };
+}
+
+export function sanitizeRoomSettingsPayload(current, patch) {
+  const cur = isPlainObject(current) ? current : {};
+  const pat = isPlainObject(patch) ? patch : {};
+
+  const biome = VALID_BIOME_SET.has(pat.biome)
+    ? pat.biome
+    : (VALID_BIOME_SET.has(cur.biome) ? cur.biome : "city");
+
+  const aiCopsEnabled = readBoolWithFallback(pat, cur, "aiCopsEnabled", true);
+  const civilianOnlyAi = readBoolWithFallback(pat, cur, "civilianOnlyAi", false);
+  const destructibleBuildingsEnabled = readBoolWithFallback(pat, cur, "destructibleBuildingsEnabled", false);
+
+  const curDestruct = clampRound(
+    Object.hasOwn(cur, "buildingDestructionLevel") ? cur.buildingDestructionLevel : undefined,
+    BUILDING_DESTRUCTION_BOUNDS.min,
+    BUILDING_DESTRUCTION_BOUNDS.max,
+    BUILDING_DESTRUCTION_BOUNDS.default,
+    2
+  );
+  const buildingDestructionLevel = Object.hasOwn(pat, "buildingDestructionLevel")
+    ? clampRound(pat.buildingDestructionLevel, BUILDING_DESTRUCTION_BOUNDS.min, BUILDING_DESTRUCTION_BOUNDS.max, curDestruct, 2)
+    : curDestruct;
+
+  const curCopInt = clampRound(Object.hasOwn(cur, "copIntensity") ? cur.copIntensity : undefined, 0.4, 2.0, 1.0, 2);
+  const copIntensity = Object.hasOwn(pat, "copIntensity")
+    ? clampRound(pat.copIntensity, 0.4, 2.0, curCopInt, 2)
+    : curCopInt;
+
+  const curStars = Math.round(clampRound(Object.hasOwn(cur, "startStars") ? cur.startStars : undefined, 1, 5, 1, 0));
+  const startStars = Object.hasOwn(pat, "startStars")
+    ? Math.round(clampRound(pat.startStars, 1, 5, curStars, 0))
+    : curStars;
+
+  const curTraffic = clampRound(Object.hasOwn(cur, "trafficDensity") ? cur.trafficDensity : undefined, 0.0, 2.0, 1.0, 2);
+  const trafficDensity = Object.hasOwn(pat, "trafficDensity")
+    ? clampRound(pat.trafficDensity, 0.0, 2.0, curTraffic, 2)
+    : curTraffic;
+
+  const curItemDensity = clampRound(Object.hasOwn(cur, "itemBoxDensity") ? cur.itemBoxDensity : undefined, 0.1, 5.0, 1.2, 2);
+  const itemBoxDensity = Object.hasOwn(pat, "itemBoxDensity")
+    ? clampRound(pat.itemBoxDensity, 0.1, 5.0, curItemDensity, 2)
+    : curItemDensity;
+
+  const curSugarRate = clampRound(Object.hasOwn(cur, "sugarBoxRate") ? cur.sugarBoxRate : undefined, 0.0, 5.0, 1.0, 2);
+  const sugarBoxRate = Object.hasOwn(pat, "sugarBoxRate")
+    ? clampRound(pat.sugarBoxRate, 0.0, 5.0, curSugarRate, 2)
+    : curSugarRate;
+
+  const nukeKillDoubleOdds = readBoolWithFallback(pat, cur, "nukeKillDoubleOdds", true);
+  const instantCopMissileReload = readBoolWithFallback(pat, cur, "instantCopMissileReload", false);
+
+  const curGravity = clampRound(Object.hasOwn(cur, "gravityMult") ? cur.gravityMult : undefined, 0.4, 1.6, 1.0, 2);
+  const gravityMult = Object.hasOwn(pat, "gravityMult")
+    ? clampRound(pat.gravityMult, 0.4, 1.6, curGravity, 2)
+    : curGravity;
+
+  let worldSeed;
+  const patSeed = Object.hasOwn(pat, "worldSeed") ? readFiniteNumber(pat.worldSeed) : null;
+  const curSeed = Object.hasOwn(cur, "worldSeed") ? readFiniteNumber(cur.worldSeed) : null;
+  if (patSeed !== null) {
+    const s = Math.floor(Math.abs(patSeed));
+    worldSeed = s > 0 ? Math.min(2147483647, s) : 777123;
+  } else if (curSeed !== null) {
+    const s = Math.floor(Math.abs(curSeed));
+    worldSeed = s > 0 ? Math.min(2147483647, s) : 777123;
+  } else {
+    worldSeed = Math.floor(100000 + Math.random() * 900000);
+  }
+
+  const enabledItems = {};
+  for (const id of ROOM_ABILITY_IDS) {
+    enabledItems[id] = true;
+  }
+  if (isPlainObject(cur.enabledItems)) {
+    for (const id of ROOM_ABILITY_IDS) {
+      if (Object.hasOwn(cur.enabledItems, id)) {
+        const b = parseStrictBool(cur.enabledItems[id]);
+        if (b !== undefined) enabledItems[id] = b;
+      }
+    }
+  }
+  if (isPlainObject(pat.enabledItems)) {
+    for (const id of ROOM_ABILITY_IDS) {
+      if (Object.hasOwn(pat.enabledItems, id)) {
+        const b = parseStrictBool(pat.enabledItems[id]);
+        if (b !== undefined) enabledItems[id] = b;
+      }
+    }
+  }
+
+  const itemWeights = createDefaultItemWeights();
+  if (isPlainObject(cur.itemWeights)) {
+    for (const id of ROOM_ABILITY_IDS) {
+      if (Object.hasOwn(cur.itemWeights, id)) {
+        const n = readFiniteNumber(cur.itemWeights[id]);
+        if (n !== null) itemWeights[id] = clampDropRatePct(n);
+      }
+    }
+  }
+  if (isPlainObject(pat.itemWeights)) {
+    for (const id of ROOM_ABILITY_IDS) {
+      if (Object.hasOwn(pat.itemWeights, id)) {
+        const n = readFiniteNumber(pat.itemWeights[id]);
+        if (n !== null) itemWeights[id] = clampDropRatePct(n);
+      }
+    }
+  }
+
+  const curRules = isPlainObject(cur.lobbyRules) ? cur.lobbyRules : {};
+  const patRules = isPlainObject(pat.lobbyRules) ? pat.lobbyRules : {};
+
+  const curUSpd = clampRound(Object.hasOwn(curRules, "universalSpeedMult") ? curRules.universalSpeedMult : undefined, 0.6, 1.7, 1.0, 2);
+  const curUDrf = clampRound(Object.hasOwn(curRules, "universalDriftMult") ? curRules.universalDriftMult : undefined, 0.6, 1.7, 1.0, 2);
+  const curUMass = clampRound(Object.hasOwn(curRules, "universalMassMult") ? curRules.universalMassMult : undefined, 0.6, 1.9, 1.0, 2);
+  const curUScl = clampRound(Object.hasOwn(curRules, "universalScaleMult") ? curRules.universalScaleMult : undefined, 0.65, 1.7, 1.0, 2);
+
+  const curUVeh = Object.hasOwn(curRules, "universalVehicleId") && RACER_VEHICLE_ID_SET.has(curRules.universalVehicleId)
+    ? curRules.universalVehicleId
+    : "sedan";
+  const curUMode = Object.hasOwn(curRules, "universalCharacterMode") && VALID_CHAR_MODE_SET.has(curRules.universalCharacterMode)
+    ? curRules.universalCharacterMode
+    : "car_driver";
+
+  const lobbyRules = {
+    lockStats: readBoolWithFallback(patRules, curRules, "lockStats", true),
+    allowCarChoice: readBoolWithFallback(patRules, curRules, "allowCarChoice", true),
+    allowModeChoice: readBoolWithFallback(patRules, curRules, "allowModeChoice", true),
+    allowCustomPhotos: readBoolWithFallback(patRules, curRules, "allowCustomPhotos", true),
+    allowPlayerCops: readBoolWithFallback(patRules, curRules, "allowPlayerCops", true),
+    shareHostSounds: readBoolWithFallback(patRules, curRules, "shareHostSounds", true),
+    universalSpeedMult: Object.hasOwn(patRules, "universalSpeedMult")
+      ? clampRound(patRules.universalSpeedMult, 0.6, 1.7, curUSpd, 2)
+      : curUSpd,
+    universalDriftMult: Object.hasOwn(patRules, "universalDriftMult")
+      ? clampRound(patRules.universalDriftMult, 0.6, 1.7, curUDrf, 2)
+      : curUDrf,
+    universalMassMult: Object.hasOwn(patRules, "universalMassMult")
+      ? clampRound(patRules.universalMassMult, 0.6, 1.9, curUMass, 2)
+      : curUMass,
+    universalScaleMult: Object.hasOwn(patRules, "universalScaleMult")
+      ? clampRound(patRules.universalScaleMult, 0.65, 1.7, curUScl, 2)
+      : curUScl,
+    universalVehicleId:
+      Object.hasOwn(patRules, "universalVehicleId") && RACER_VEHICLE_ID_SET.has(patRules.universalVehicleId)
+        ? patRules.universalVehicleId
+        : curUVeh,
+    universalCharacterMode:
+      Object.hasOwn(patRules, "universalCharacterMode") && VALID_CHAR_MODE_SET.has(patRules.universalCharacterMode)
+        ? patRules.universalCharacterMode
+        : curUMode,
+  };
+
+  const curVt = sanitizeVehicleTuning(cur.vehicleTuning);
+  const vehicleTuning = Object.hasOwn(pat, "vehicleTuning")
+    ? sanitizeVehicleTuning(pat.vehicleTuning, curVt)
+    : curVt;
+
+  const curAt = sanitizeAbilityTuning(cur.abilityTuning);
+  const abilityTuning = Object.hasOwn(pat, "abilityTuning")
+    ? sanitizeAbilityTuning(pat.abilityTuning, curAt)
+    : curAt;
+
+  return {
+    biome,
+    aiCopsEnabled,
+    civilianOnlyAi,
+    destructibleBuildingsEnabled,
+    buildingDestructionLevel,
+    copIntensity,
+    startStars,
+    trafficDensity,
+    itemBoxDensity,
+    sugarBoxRate,
+    nukeKillDoubleOdds,
+    instantCopMissileReload,
+    gravityMult,
+    worldSeed,
+    enabledItems,
+    itemWeights,
+    vehicleTuning,
+    abilityTuning,
+    lobbyRules,
+  };
+}
+
+export function clampAbilityEventFields(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = { ...raw };
+  const rawId = out.abilityId || out.kind || out.type;
+  const abId = typeof rawId === "string" ? rawId.trim().slice(0, 64) : "";
+  const isCopMissile = abId === "cop_missile";
+  const isNuke = abId === "tactical_nuke";
+
+  const fieldBounds = {
+    x: [-5000, 5000],
+    z: [-5000, 5000],
+    dropX: [-5000, 5000],
+    dropZ: [-5000, 5000],
+    y: [-100, 500],
+    dropY: [-100, 500],
+    vx: [-350, 350],
+    vy: [-350, 350],
+    vz: [-350, 350],
+    angle: [-1000, 1000],
+    speedMult: isCopMissile ? [0.25, 4.0] : [0.5, 2.5],
+    homingMult: isCopMissile ? [0.0, 4.0] : [0.0, 3.0],
+    radiusMult: [0.4, 2.5],
+    powerMult: [0.4, 3.0],
+    durationMult: [0.4, 2.5],
+    fuseMult: [0.3, 2.5],
+    countdownMult: [0.4, 2.5],
+    scaleMult: [0.6, 2.0],
+    damage: [1, 250],
+    maxPlayerDamage: [1, 250],
+    blastRadius: isNuke ? [1, 200] : [0.5, 40],
+    speed: [12, 300],
+    turnRate: [0, 30],
+    fuseSec: [0.2, 8.0],
+    ownerScale: [0.4, 5.0],
+    playerRadius: [0.4, 12.0],
+  };
+
+  for (const [key, [min, max]] of Object.entries(fieldBounds)) {
+    if (!Object.hasOwn(out, key) || out[key] === undefined || out[key] === null) continue;
+    const n = readFiniteNumber(out[key]);
+    if (n === null) {
+      delete out[key];
+    } else {
+      out[key] = Math.max(min, Math.min(max, n));
+    }
+  }
+  return out;
+}
+
+export function clampPvpBumpPayload(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  let vx = readFiniteNumber(raw.vx);
+  let vz = readFiniteNumber(raw.vz);
+  vx = vx === null ? 0 : vx;
+  vz = vz === null ? 0 : vz;
+  const maxAbs = Math.max(Math.abs(vx), Math.abs(vz));
+  if (maxAbs > 180 && maxAbs > 0) {
+    const pre = 180 / maxAbs;
+    vx *= pre;
+    vz *= pre;
+  }
+  const hMag = Math.hypot(vx, vz);
+  if (hMag > 180 && hMag > 0) {
+    const scale = 180 / hMag;
+    vx *= scale;
+    vz *= scale;
+  }
+  const rawVy = readFiniteNumber(raw.vy);
+  const vy = rawVy === null ? 0 : Math.max(-30, Math.min(60, rawVy));
+  const rawSpin = readFiniteNumber(raw.spinOut);
+  const spinOut = rawSpin === null ? 0 : Math.max(0, Math.min(6, rawSpin));
+  return {
+    vx,
+    vy,
+    vz,
+    spinOut,
+    power: Boolean(raw.power),
+  };
+}
+
+export function isAbilityEnabledForEvent(settings, payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const enabledMap = settings?.enabledItems;
+  if (!enabledMap || typeof enabledMap !== "object") return true;
+  const rawId = payload.abilityId || payload.kind || (payload.type !== "ability_event" ? payload.type : "");
+  const abId = typeof rawId === "string" ? rawId.trim() : "";
+  if (!abId) return true;
+  const canonicalId = abId === "rpg_rocket" ? "homing_rocket" : abId;
+  return enabledMap[canonicalId] !== false;
+}
+
+export function sanitizeClientSettings(raw) {
+  const defaults = createDefaultSettings();
+  if (!isPlainObject(raw)) return defaults;
+
+  const validCam = ["smashy", "chase", "pov"].includes(raw.cameraMode)
+    ? raw.cameraMode
+    : defaults.cameraMode;
+  const validGfx = ["high", "balanced", "performance"].includes(raw.graphicsQuality)
+    ? raw.graphicsQuality
+    : defaults.graphicsQuality;
+  const validUnit = ["mph", "kmh"].includes(raw.speedUnit)
+    ? raw.speedUnit
+    : defaults.speedUnit;
+  const validTouch = ["split", "buttons", "joystick"].includes(raw.touchStyle)
+    ? raw.touchStyle
+    : defaults.touchStyle;
+  const validHudPreset = ["thumbs", "claw", "lefty", "custom"].includes(raw.hudLayoutPreset)
+    ? raw.hudLayoutPreset
+    : defaults.hudLayoutPreset;
+
+  const baseHudLayout = cloneHudLayout(
+    ["thumbs", "claw", "lefty"].includes(validHudPreset) ? validHudPreset : "thumbs"
+  );
+  const mergedHudLayout = {};
+  const rawHud = isPlainObject(raw.hudLayout) ? raw.hudLayout : {};
+  for (const [wid, defPos] of Object.entries(baseHudLayout)) {
+    const savedPos = Object.hasOwn(rawHud, wid) && isPlainObject(rawHud[wid]) ? rawHud[wid] : null;
+    if (savedPos) {
+      mergedHudLayout[wid] = {
+        xPct: clampRound(savedPos.xPct, 6, 94, defPos.xPct, 2),
+        yPct: clampRound(savedPos.yPct, 8, 93, defPos.yPct, 2),
+        scale: clampRound(savedPos.scale, 0.7, 1.6, defPos.scale, 2),
+        opacity: clampRound(savedPos.opacity, 0.4, 1.0, defPos.opacity, 2),
+      };
+    } else {
+      mergedHudLayout[wid] = { ...defPos };
+    }
+  }
+
+  const rawKeybinds = cloneKeybinds(isPlainObject(raw.keybinds) ? raw.keybinds : DEFAULT_KEYBINDS);
+  const mergedKeybinds = {};
+  for (const [act, defCodes] of Object.entries(DEFAULT_KEYBINDS)) {
+    const clean = (rawKeybinds[act] || []).filter((c) => typeof c === "string" && c.length > 0);
+    mergedKeybinds[act] = clean.length > 0 ? clean : [...defCodes];
+  }
+
+  const roomPart = sanitizeRoomSettingsPayload(defaults, raw);
+
+  return {
+    playerName:
+      typeof raw.playerName === "string" && raw.playerName.trim().length > 0
+        ? raw.playerName.trim().slice(0, 24)
+        : defaults.playerName,
+    playerRole: raw.playerRole === "cop" ? "cop" : "runner",
+    copVehicleId: COP_VEHICLE_ID_SET.has(raw.copVehicleId) ? raw.copVehicleId : defaults.copVehicleId,
+    characterMode: VALID_CHAR_MODE_SET.has(raw.characterMode) ? raw.characterMode : defaults.characterMode,
+    vehicleId: RACER_VEHICLE_ID_SET.has(raw.vehicleId) ? raw.vehicleId : defaults.vehicleId,
+    primaryColor:
+      typeof raw.primaryColor === "string" && raw.primaryColor.length > 0 && raw.primaryColor.length <= 32
+        ? raw.primaryColor
+        : defaults.primaryColor,
+    accentColor:
+      typeof raw.accentColor === "string" && raw.accentColor.length > 0 && raw.accentColor.length <= 32
+        ? raw.accentColor
+        : defaults.accentColor,
+    avatarId:
+      typeof raw.avatarId === "string" && raw.avatarId.length > 0 && raw.avatarId.length <= 64
+        ? raw.avatarId
+        : defaults.avatarId,
+    customCopsEnabled: readBoolWithFallback(raw, defaults, "customCopsEnabled", true),
+    aiCopsEnabled: roomPart.aiCopsEnabled,
+    civilianOnlyAi: roomPart.civilianOnlyAi,
+    destructibleBuildingsEnabled: roomPart.destructibleBuildingsEnabled,
+    buildingDestructionLevel: roomPart.buildingDestructionLevel,
+    instantCopMissileReload: roomPart.instantCopMissileReload,
+    speedMult: clampRound(raw.speedMult, VEHICLE_TUNING_BOUNDS.speedMult.min, VEHICLE_TUNING_BOUNDS.speedMult.max, defaults.speedMult, 2),
+    driftMult: clampRound(raw.driftMult, VEHICLE_TUNING_BOUNDS.driftMult.min, VEHICLE_TUNING_BOUNDS.driftMult.max, defaults.driftMult, 2),
+    accelMult: clampRound(raw.accelMult, VEHICLE_TUNING_BOUNDS.speedMult.min, VEHICLE_TUNING_BOUNDS.speedMult.max, defaults.accelMult, 2),
+    massMult: clampRound(raw.massMult, VEHICLE_TUNING_BOUNDS.massMult.min, VEHICLE_TUNING_BOUNDS.massMult.max, defaults.massMult, 2),
+    scaleMult: clampRound(raw.scaleMult, VEHICLE_TUNING_BOUNDS.scaleMult.min, VEHICLE_TUNING_BOUNDS.scaleMult.max, defaults.scaleMult, 2),
+    biome: roomPart.biome,
+    copIntensity: roomPart.copIntensity,
+    startStars: roomPart.startStars,
+    trafficDensity: roomPart.trafficDensity,
+    itemBoxDensity: roomPart.itemBoxDensity,
+    sugarBoxRate: roomPart.sugarBoxRate,
+    gravityMult: roomPart.gravityMult,
+    cameraMode: validCam,
+    povFov: Math.round(clampRound(raw.povFov, 62, 96, defaults.povFov, 0)),
+    cameraShakeMult: clampRound(raw.cameraShakeMult, 0, 1.5, defaults.cameraShakeMult, 2),
+    graphicsQuality: validGfx,
+    speedUnit: validUnit,
+    touchStyle: validTouch,
+    autoAccelerate: typeof raw.autoAccelerate === "boolean" ? raw.autoAccelerate : defaults.autoAccelerate,
+    invertSteer: Boolean(raw.invertSteer),
+    steerSensitivity: clampRound(raw.steerSensitivity, 0.7, 1.4, defaults.steerSensitivity, 2),
+    steerDeadzone: clampRound(raw.steerDeadzone, 0, 0.22, defaults.steerDeadzone, 2),
+    showTouchControlsDesktop: raw.showTouchControlsDesktop !== false,
+    showKeyHints: raw.showKeyHints !== false,
+    showSpeedometer: raw.showSpeedometer !== false,
+    showMinimap: raw.showMinimap !== false,
+    showFps: Boolean(raw.showFps),
+    showQuickCamBtn: raw.showQuickCamBtn !== false,
+    screenEffects: raw.screenEffects !== false,
+    haptics: raw.haptics !== false,
+    soundVolume: clampRound(raw.soundVolume, 0, 1, defaults.soundVolume, 2),
+    sfxEngineVol: clampRound(raw.sfxEngineVol, 0, 1, defaults.sfxEngineVol, 2),
+    sfxActionVol: clampRound(raw.sfxActionVol, 0, 1, defaults.sfxActionVol, 2),
+    hudLayoutPreset: validHudPreset,
+    hudLayout: mergedHudLayout,
+    keybinds: mergedKeybinds,
+    worldSeed: roomPart.worldSeed,
+    enabledItems: roomPart.enabledItems,
+    itemWeights: roomPart.itemWeights,
+    nukeKillDoubleOdds: roomPart.nukeKillDoubleOdds,
+    vehicleTuning: roomPart.vehicleTuning,
+    abilityTuning: roomPart.abilityTuning,
+    lobbyRules: roomPart.lobbyRules,
+  };
+}
+
+export function applyHostSettingsToClient(localSettings, hostRoomSettings, options = {}) {
+  const cleanLocal = sanitizeClientSettings(localSettings);
+  if (!isPlainObject(hostRoomSettings)) return cleanLocal;
+
+  const isHost = Boolean(options?.isHost);
+  const syncedRoom = sanitizeRoomSettingsPayload(cleanLocal, hostRoomSettings);
+  const hasHostSeed = Object.hasOwn(hostRoomSettings, "worldSeed") && readFiniteNumber(hostRoomSettings.worldSeed) !== null;
+  const lockStats = syncedRoom.lobbyRules.lockStats !== false;
+
+  const next = {
+    ...cleanLocal,
+    biome: syncedRoom.biome,
+    aiCopsEnabled: syncedRoom.aiCopsEnabled,
+    civilianOnlyAi: syncedRoom.civilianOnlyAi,
+    destructibleBuildingsEnabled: syncedRoom.destructibleBuildingsEnabled,
+    buildingDestructionLevel: syncedRoom.buildingDestructionLevel,
+    copIntensity: syncedRoom.copIntensity,
+    startStars: syncedRoom.startStars,
+    trafficDensity: syncedRoom.trafficDensity,
+    itemBoxDensity: syncedRoom.itemBoxDensity,
+    sugarBoxRate: syncedRoom.sugarBoxRate,
+    nukeKillDoubleOdds: syncedRoom.nukeKillDoubleOdds,
+    instantCopMissileReload: syncedRoom.instantCopMissileReload,
+    gravityMult: syncedRoom.gravityMult,
+    worldSeed: hasHostSeed ? syncedRoom.worldSeed : cleanLocal.worldSeed,
+    enabledItems: syncedRoom.enabledItems,
+    itemWeights: syncedRoom.itemWeights,
+    abilityTuning: syncedRoom.abilityTuning,
+    lobbyRules: syncedRoom.lobbyRules,
+    vehicleTuning: isHost || lockStats ? syncedRoom.vehicleTuning : cleanLocal.vehicleTuning,
+  };
+
+  if (!isHost) {
+    if (next.lobbyRules.allowModeChoice === false) {
+      next.characterMode = next.lobbyRules.universalCharacterMode;
+    }
+    if (next.lobbyRules.allowCarChoice === false) {
+      next.vehicleId = next.lobbyRules.universalVehicleId;
+    }
+    if (next.lobbyRules.allowPlayerCops === false && next.playerRole === "cop") {
+      next.playerRole = "runner";
+    }
+  }
+
+  return next;
+}
+
 export function createDefaultSettings() {
   const enabledItems = {};
   for (const ab of ABILITIES) enabledItems[ab.id] = true;
   return {
-    playerName: 'Tanner',
-    playerRole: 'runner',        // 'runner' (Getaway) | 'cop' (Playable Police Officer)
-    copVehicleId: 'cop_heli',    // 'cop_cruiser' | 'cop_swat' | 'cop_heli' | 'cop_tank'
-    characterMode: 'car_driver', // 'car_driver' | 'photo_car' | 'runner'
-    vehicleId: 'sedan',
-    primaryColor: '#ef4444',
-    accentColor: '#fef08a',
-    avatarId: 'default_hero',
+    playerName: "Tanner",
+    playerRole: "runner",        // "runner" (Getaway) | "cop" (Playable Police Officer)
+    copVehicleId: "cop_heli",    // "cop_cruiser" | "cop_swat" | "cop_heli" | "cop_tank"
+    characterMode: "car_driver", // "car_driver" | "photo_car" | "runner"
+    vehicleId: "sedan",
+    primaryColor: "#ef4444",
+    accentColor: "#fef08a",
+    avatarId: "default_hero",
     customCopsEnabled: true,
     aiCopsEnabled: true,         // true = AI police spawn & chase; false = 0 AI cops!
+    civilianOnlyAi: false,       // true = civilian traffic only (no AI cops or AI outlaw racers)
+    destructibleBuildingsEnabled: false,
+    buildingDestructionLevel: BUILDING_DESTRUCTION_BOUNDS.default,
     instantCopMissileReload: false, // true = 0s instant missile reload for Police Heli & Tank!
     // Garage stat multipliers (0.6 .. 1.6)
     speedMult: 1.0,
@@ -618,7 +1598,7 @@ export function createDefaultSettings() {
     massMult: 1.0,
     scaleMult: 1.0,
     // World settings
-    biome: 'city',               // 'city' | 'desert' | 'snow'
+    biome: "city",               // "city" | "desert" | "snow"
     copIntensity: 1.0,           // 0.6 (chill) | 1.0 (normal) | 1.45 (insane)
     startStars: 1,               // 1..5
     trafficDensity: 1.0,         // 0 .. 1.8
@@ -626,12 +1606,12 @@ export function createDefaultSettings() {
     sugarBoxRate: 1.0,           // 0.0 .. 5.0 (0% .. 500%)
     gravityMult: 1.0,            // 0.6 (moon jumps) .. 1.3
     // Personal Camera, Display, Controls, HUD Layout & Audio Settings (never overwritten by Host Lobby!)
-    cameraMode: 'smashy',        // 'smashy' (angled overhead) | 'chase' (behind car) | 'pov' (first-person hood view)
+    cameraMode: "smashy",        // "smashy" (angled overhead) | "chase" (behind car) | "pov" (first-person hood view)
     povFov: 78,                  // 62 .. 96 degrees in POV camera
     cameraShakeMult: 1.0,        // 0.0 (off) .. 1.5
-    graphicsQuality: 'high',     // 'high' | 'balanced' | 'performance'
-    speedUnit: 'mph',            // 'mph' | 'kmh'
-    touchStyle: 'split',         // 'split' (Buttons + Split Tap) | 'buttons' (Buttons Only) | 'joystick' (Thumbstick + Buttons)
+    graphicsQuality: "high",     // "high" | "balanced" | "performance"
+    speedUnit: "mph",            // "mph" | "kmh"
+    touchStyle: "split",         // "split" (Buttons + Split Tap) | "buttons" (Buttons Only) | "joystick" (Thumbstick + Buttons)
     autoAccelerate: true,        // true = Smashy auto-gas; false = Manual Gas pedal [W / Up / GAS button]
     invertSteer: false,
     steerSensitivity: 1.0,       // 0.7 .. 1.4 personal steering feel
@@ -647,13 +1627,15 @@ export function createDefaultSettings() {
     soundVolume: 0.85,
     sfxEngineVol: 0.85,
     sfxActionVol: 1.0,
-    hudLayoutPreset: 'thumbs',   // 'thumbs' | 'claw' | 'lefty' | 'custom'
-    hudLayout: cloneHudLayout('thumbs'),
+    hudLayoutPreset: "thumbs",   // "thumbs" | "claw" | "lefty" | "custom"
+    hudLayout: cloneHudLayout("thumbs"),
     keybinds: cloneKeybinds(),
     worldSeed: 777123,
     enabledItems,
     itemWeights: createDefaultItemWeights(), // 0.1 .. 1000 (% weight multiplier per ability)
     nukeKillDoubleOdds: true,    // Doubles Tactical Nuke drop weight per real-player elimination!
+    vehicleTuning: createDefaultVehicleTuning(),
+    abilityTuning: createDefaultAbilityTuning(),
     lobbyRules: {
       lockStats: true,
       allowCarChoice: true,
@@ -665,8 +1647,8 @@ export function createDefaultSettings() {
       universalDriftMult: 1.0,
       universalMassMult: 1.0,
       universalScaleMult: 1.0,
-      universalVehicleId: 'sedan',
-      universalCharacterMode: 'car_driver',
+      universalVehicleId: "sedan",
+      universalCharacterMode: "car_driver",
     },
   };
 }

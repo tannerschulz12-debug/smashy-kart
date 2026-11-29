@@ -14,6 +14,7 @@ import {
   emitPropVisuals,
   emitItemBoxVisuals,
   emitProjectileVisuals,
+  emitBuildingVisuals,
 } from './models.js';
 
 const FLOATS_PER_INSTANCE = 13; // pos(3), scale(3), rot(3), color+emissive/alpha(4)
@@ -635,8 +636,33 @@ class StaticBoxCollector {
   }
 }
 
-function buildChunkStaticInstanceData(chunk, world, biome) {
-  const col = new StaticBoxCollector();
+function concatFloat32Arrays(a, b) {
+  if (!a || a.length === 0) return b || new Float32Array(0);
+  if (!b || b.length === 0) return a;
+  const out = new Float32Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function getChunkBuildingSignature(chunk, world) {
+  const buildings = chunk?.buildings;
+  if (!buildings || buildings.length === 0) return '';
+  if (world && world.options && world.options.destructibleBuildingsEnabled === false) {
+    return 'off';
+  }
+  const hasStateFn = typeof world?.getBuildingState === 'function';
+  let sig = '';
+  for (let i = 0; i < buildings.length; i++) {
+    const b = buildings[i];
+    const st = hasStateFn ? world.getBuildingState(b) : b;
+    const part = st?.destroyed ? 'D' : String(Math.round((Number(st?.damageFrac) || 0) * 1000));
+    sig += i === 0 ? part : ',' + part;
+  }
+  return sig;
+}
+
+function emitChunkTerrainBoxes(col, chunk, world, biome) {
   const { cx, cz, x0, z0, x1, z1, district, lotBounds } = chunk;
   const cs = WORLD_CONFIG.CHUNK_SIZE;
   const centerX = x0 + cs * 0.5;
@@ -838,113 +864,36 @@ function buildChunkStaticInstanceData(chunk, world, biome) {
     }
   }
 
-  // Buildings (Skyscrapers, Houses, Control Towers, Hangars, Desert Mesas, Diners, Snow Cabins)
-  for (const b of chunk.buildings) {
-    emitBuildingStaticBoxes(col, b);
-  }
+}
+function emitBuildingStaticBoxes(col, b, buildingStateOrWorld = null) {
+  emitBuildingVisuals(col, b, buildingStateOrWorld);
+}
 
+function emitChunkBuildingBoxes(col, chunk, world) {
+  const buildings = chunk?.buildings;
+  if (!buildings) return;
+  for (let i = 0; i < buildings.length; i++) {
+    emitBuildingStaticBoxes(col, buildings[i], world);
+  }
+}
+
+export function buildChunkTerrainInstanceData(chunk, world, biome) {
+  const col = new StaticBoxCollector();
+  emitChunkTerrainBoxes(col, chunk, world, biome);
   return col.toFloat32Array();
 }
 
-function emitBuildingStaticBoxes(col, b) {
-  if (b.style === 'control_tower') {
-    // Voxel Air-Traffic Control Tower: tapered concrete shaft + 360° cyan glass cab + spinning-look radar beacon!
-    const shaftH = b.height * 0.74;
-    const cabH = b.height * 0.18;
-    col.addBox(b.x, 2.2, b.z, b.w, 4.4, b.d, '#cbd5e1');
-    col.addBox(b.x, shaftH * 0.5, b.z, b.w * 0.62, shaftH, b.d * 0.62, b.color);
-    col.addBox(b.x, shaftH + 0.35, b.z, b.w * 1.12, 0.7, b.d * 1.12, '#dc2626');
-    col.addBox(b.x, shaftH + 0.7 + cabH * 0.5, b.z, b.w * 1.04, cabH, b.d * 1.04, '#38bdf8', 0, 0, 0, 0.45);
-    col.addBox(b.x, shaftH + 0.7 + cabH + 0.35, b.z, b.w * 1.16, 0.7, b.d * 1.16, '#ffffff');
-    // Radar mast + warning beacon
-    const topY = shaftH + 1.05 + cabH;
-    col.addBox(b.x, topY + 1.8, b.z, 0.48, 3.6, 0.48, '#94a3b8');
-    col.addBox(b.x, topY + 2.6, b.z, 3.6, 0.52, 0.42, '#f8fafc', 0.4, 0, 0, 0.35);
-    col.addBox(b.x, topY + 3.9, b.z, 0.75, 0.75, 0.75, '#ef4444', 0, 0, 0, 0.95);
-    return;
-  }
+export function buildChunkBuildingsInstanceData(chunk, world) {
+  const col = new StaticBoxCollector();
+  emitChunkBuildingBoxes(col, chunk, world);
+  return col.toFloat32Array();
+}
 
-  if (b.style === 'hangar') {
-    // Wide Airport Stunt Hangar with arched stepped roof & neon trim
-    const wallH = b.height * 0.72;
-    col.addBox(b.x, wallH * 0.5, b.z, b.w, wallH, b.d, b.color);
-    col.addBox(b.x, wallH + 0.55, b.z, b.w * 0.94, 1.1, b.d * 1.02, b.roofColor);
-    col.addBox(b.x, wallH + 1.45, b.z, b.w * 0.72, 0.9, b.d * 1.02, b.roofColor);
-    col.addBox(b.x, wallH + 0.15, b.z, b.w + 0.3, 0.28, b.d + 0.3, b.accentColor, 0, 0, 0, 0.55);
-    // Open-look hangar bay door recess
-    col.addBox(b.x - b.w * 0.5 - 0.06, wallH * 0.44, b.z, 0.14, wallH * 0.82, b.d * 0.76, '#0f172a');
-    return;
-  }
-
-  if (b.style === 'mesa') {
-    // Terraced Desert Sandstone Mesa!
-    const h1 = b.height * 0.48;
-    const h2 = b.height * 0.32;
-    const h3 = b.height * 0.2;
-    col.addBox(b.x, h1 * 0.5, b.z, b.w, h1, b.d, b.color);
-    col.addBox(b.x, h1 + 0.2, b.z, b.w * 1.01, 0.4, b.d * 1.01, b.accentColor);
-    col.addBox(b.x, h1 + h2 * 0.5, b.z, b.w * 0.78, h2, b.d * 0.78, b.roofColor);
-    col.addBox(b.x, h1 + h2 + h3 * 0.5, b.z, b.w * 0.54, h3, b.d * 0.54, b.color);
-    return;
-  }
-
-  if (b.style === 'house' || b.style === 'cabin' || b.style === 'chalet') {
-    const wallH = b.height * 0.68;
-    col.addBox(b.x, wallH * 0.5, b.z, b.w, wallH, b.d, b.color);
-    // Pitched stepped voxel gable roof
-    const steps = 3;
-    const roofH = b.height * 0.36;
-    for (let s = 0; s < steps; s++) {
-      const frac = 1.06 - s * 0.26;
-      const sh = roofH / steps;
-      col.addBox(b.x, wallH + (s + 0.5) * sh, b.z, b.w * frac, sh + 0.05, b.d * frac, b.roofColor);
-    }
-    // Warm glowing front/back windows & door
-    col.addBox(b.x - b.w * 0.24, wallH * 0.55, b.z - b.d * 0.5 - 0.05, 1.4, 1.3, 0.12, '#fef08a', 0, 0, 0, 0.45);
-    col.addBox(b.x + b.w * 0.24, wallH * 0.55, b.z - b.d * 0.5 - 0.05, 1.4, 1.3, 0.12, '#fef08a', 0, 0, 0, 0.45);
-    col.addBox(b.x, 1.15, b.z - b.d * 0.5 - 0.06, 1.25, 2.1, 0.14, '#78350f');
-    // Chimney
-    col.addBox(b.x + b.w * 0.28, b.height + 0.45, b.z + b.d * 0.2, 1.05, 1.4, 1.05, '#7f1d1d');
-    return;
-  }
-
-  // Skyscraper / Gas Store / Diner / Monument
-  if (b.tiers >= 2 && b.height > 16) {
-    const lowerH = b.height * 0.68;
-    const upperH = b.height - lowerH;
-    col.addBox(b.x, lowerH * 0.5, b.z, b.w, lowerH, b.d, b.color);
-    col.addBox(b.x, lowerH, b.z, b.w + 0.5, 0.45, b.d + 0.5, b.accentColor);
-    col.addBox(b.x, lowerH + upperH * 0.5, b.z, b.w * 0.76, upperH, b.d * 0.76, b.color);
-    col.addBox(b.x, b.height + 0.22, b.z, b.w * 0.8, 0.45, b.d * 0.8, b.roofColor);
-    // Rooftop AC unit & spire
-    col.addBox(b.x - 1.5, b.height + 0.9, b.z + 1.2, 2.1, 1.1, 2.1, '#94a3b8');
-    if (b.tiers >= 3) {
-      col.addBox(b.x, b.height + 2.4, b.z, 0.45, 3.8, 0.45, '#e2e8f0');
-      col.addBox(b.x, b.height + 4.4, b.z, 0.65, 0.65, 0.65, '#ef4444', 0, 0, 0, 0.9);
-    }
-  } else {
-    col.addBox(b.x, b.height * 0.5, b.z, b.w, b.height, b.d, b.color);
-    col.addBox(b.x, b.height + 0.24, b.z, b.w + 0.45, 0.48, b.d + 0.45, b.roofColor);
-    if (b.height > 10) {
-      col.addBox(b.x + 1.6, b.height + 0.95, b.z - 1.2, 2.2, 1.1, 1.8, '#94a3b8');
-    }
-  }
-
-  // Crisp architectural window bands along visible facades!
-  if (b.hasWindows && b.height >= 6) {
-    const maxWinY = (b.tiers >= 2 && b.height > 16 ? b.height * 0.64 : b.height - 1.8);
-    for (let wy = 3.2; wy <= maxWinY; wy += 3.2) {
-      const lit = ((b.seed + Math.round(wy * 7)) % 5) === 0;
-      const winCol = lit ? '#fef08a' : '#1e293b';
-      const winEm = lit ? 0.5 : 0.05;
-      // Front (-Z) & Back (+Z) window strips
-      col.addBox(b.x, wy, b.z - b.d * 0.5 - 0.05, b.w * 0.78, 1.25, 0.1, winCol, 0, 0, 0, winEm);
-      col.addBox(b.x, wy, b.z + b.d * 0.5 + 0.05, b.w * 0.78, 1.25, 0.1, winCol, 0, 0, 0, winEm);
-      // West (-X) & East (+X) window strips
-      col.addBox(b.x - b.w * 0.5 - 0.05, wy, b.z, 0.1, 1.25, b.d * 0.78, winCol, 0, 0, 0, winEm);
-      col.addBox(b.x + b.w * 0.5 + 0.05, wy, b.z, 0.1, 1.25, b.d * 0.78, winCol, 0, 0, 0, winEm);
-    }
-  }
+export function buildChunkStaticInstanceData(chunk, world, biome) {
+  const col = new StaticBoxCollector();
+  emitChunkTerrainBoxes(col, chunk, world, biome);
+  emitChunkBuildingBoxes(col, chunk, world);
+  return col.toFloat32Array();
 }
 
 // ==================== Renderer3D Class ====================
@@ -1027,6 +976,8 @@ export class Renderer3D {
     // Chunk static cache (with LRU eviction; staticChunkCache & chunkStaticCache point to the same Map)
     this.chunkStaticCache = new Map();
     this.staticChunkCache = this.chunkStaticCache;
+    this.chunkTerrainCache = new Map();
+    this.chunkCacheMeta = new Map();
     this.cachedSeedKey = '';
 
     if (gl) {
@@ -1577,13 +1528,13 @@ export class Renderer3D {
       Boolean(focusEntity?.sugarActive) ||
       (focusEntity?.sugarTimer ?? focusEntity?.items?.sugarTimer ?? (focusEntity?.activeBuffs?.sugar ? 1 : 0)) > 0;
 
-    let entityScale =
-      focusEntity?.isLocal === false && focusEntity?.scale
-        ? focusEntity.scale
-        : focusEntity?.scaleMult || focusEntity?.scale || 1.0;
-    if (focusEntity?.isLocal !== false) {
-      if (isMega) entityScale *= 2.3;
-      if (isShrunk) entityScale *= 0.52;
+    const hasResolvedScale = Number.isFinite(focusEntity?.scale) && focusEntity.scale > 0;
+    let entityScale = hasResolvedScale
+      ? focusEntity.scale
+      : focusEntity?.scaleMult || 1.0;
+    if (!hasResolvedScale) {
+      if (isMega) entityScale *= focusEntity?.megaScaleFactor || 2.3;
+      else if (isShrunk && !isSugar) entityScale *= 0.55;
     }
 
     const zoom =
@@ -1629,11 +1580,17 @@ export class Renderer3D {
 
       const yawBlend = enteringPov ? 1.0 : 1.0 - Math.exp(-safeDt * 30.0);
       const pitchBlend = enteringPov ? 1.0 : 1.0 - Math.exp(-safeDt * 16.0);
+      const rawPhysPitch = focusEntity?.pitch;
+      const hasPhysPitch = Number.isFinite(rawPhysPitch) && Math.abs(rawPhysPitch) > 1e-4;
       const carAirPitch = isFlyingHeli
-        ? clamp(-vy * 0.012, -0.18, 0.18)
-        : fy > 0.25
-          ? clamp(-vy * 0.024, -0.38, 0.38)
-          : 0;
+        ? hasPhysPitch
+          ? clamp(-rawPhysPitch, -0.24, 0.24)
+          : clamp(-vy * 0.012, -0.18, 0.18)
+        : hasPhysPitch
+          ? clamp(-rawPhysPitch, -0.55, 0.55)
+          : fy > 0.25
+            ? clamp(-vy * 0.024, -0.38, 0.38)
+            : 0;
       const targetPitch = -carAirPitch + clamp(vy * 0.003, -0.05, 0.05);
 
       let nextYaw = enteringPov ? effAngle : lerpAngle(this.povYaw ?? effAngle, effAngle, yawBlend);
@@ -2192,6 +2149,74 @@ export class Renderer3D {
     );
   }
 
+_touchStaticChunkLru(key, staticArr, terrainArr, meta) {
+    this.staticChunkCache.delete(key);
+    this.staticChunkCache.set(key, staticArr);
+    if (terrainArr) {
+      this.chunkTerrainCache.delete(key);
+      this.chunkTerrainCache.set(key, terrainArr);
+    }
+    if (meta) {
+      this.chunkCacheMeta.delete(key);
+      this.chunkCacheMeta.set(key, meta);
+    }
+  }
+
+  _evictStaticChunkCacheIfNeeded() {
+    while (this.staticChunkCache.size > MAX_STATIC_CHUNK_CACHE) {
+      const oldestKey = this.staticChunkCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.staticChunkCache.delete(oldestKey);
+      this.chunkTerrainCache.delete(oldestKey);
+      this.chunkCacheMeta.delete(oldestKey);
+    }
+  }
+
+  _syncStaticChunkSeed(world, biomeId) {
+    const resetEpoch = world?.resetEpoch ?? 0;
+    const seedKey = `${world?.seed ?? 0}:${biomeId}:${resetEpoch}`;
+    if (this.cachedSeedKey !== seedKey) {
+      this.chunkStaticCache.clear();
+      this.chunkTerrainCache.clear();
+      this.chunkCacheMeta.clear();
+      this.cachedSeedKey = seedKey;
+    }
+  }
+
+  _getOrBuildStaticChunk(chunk, world, biome) {
+    const worldBuildingVer = Number.isFinite(world?.buildingVersion) ? world.buildingVersion : null;
+    let staticArr = this.staticChunkCache.get(chunk.key);
+    const meta = this.chunkCacheMeta.get(chunk.key);
+    let needsRebuild = !staticArr || !meta;
+    let nextSig = meta ? meta.sig : '';
+
+    if (!needsRebuild && (worldBuildingVer === null || meta.buildingVer !== worldBuildingVer)) {
+      nextSig = getChunkBuildingSignature(chunk, world);
+      if (nextSig !== meta.sig) {
+        needsRebuild = true;
+      } else {
+        meta.buildingVer = worldBuildingVer;
+        this._touchStaticChunkLru(chunk.key, staticArr, this.chunkTerrainCache.get(chunk.key), meta);
+      }
+    } else if (!needsRebuild) {
+      this._touchStaticChunkLru(chunk.key, staticArr, this.chunkTerrainCache.get(chunk.key), meta);
+    }
+
+    if (needsRebuild) {
+      let terrainArr = this.chunkTerrainCache.get(chunk.key);
+      if (!terrainArr) {
+        terrainArr = buildChunkTerrainInstanceData(chunk, world, biome);
+      }
+      const buildingArr = buildChunkBuildingsInstanceData(chunk, world);
+      staticArr = concatFloat32Arrays(terrainArr, buildingArr);
+      nextSig = getChunkBuildingSignature(chunk, world);
+      const nextMeta = { buildingVer: worldBuildingVer, sig: nextSig };
+      this._touchStaticChunkLru(chunk.key, staticArr, terrainArr, nextMeta);
+      this._evictStaticChunkCacheIfNeeded();
+    }
+    return staticArr;
+  }
+
   _appendCachedStaticChunk(staticFloats) {
     const count = staticFloats.length / FLOATS_PER_INSTANCE;
     if (this.opaqueCount + count > MAX_INSTANCES) return;
@@ -2225,29 +2250,12 @@ export class Renderer3D {
 
     // 1. Assemble visible world chunks (cached static geometry + dynamic props, ? boxes, water foam & geysers)
     if (world) {
-      const seedKey = `${world.seed}:${biomeId}`;
-      if (this.cachedSeedKey !== seedKey) {
-        this.chunkStaticCache.clear();
-        this.cachedSeedKey = seedKey;
-      }
+      this._syncStaticChunkSeed(world, biomeId);
 
       const chunks = world.getVisibleChunks(focusX, focusZ);
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
-        let staticArr = this.staticChunkCache.get(chunk.key);
-        if (staticArr) {
-          // Refresh LRU order
-          this.staticChunkCache.delete(chunk.key);
-          this.staticChunkCache.set(chunk.key, staticArr);
-        } else {
-          staticArr = buildChunkStaticInstanceData(chunk, world, biome);
-          this.staticChunkCache.set(chunk.key, staticArr);
-          while (this.staticChunkCache.size > MAX_STATIC_CHUNK_CACHE) {
-            const oldestKey = this.staticChunkCache.keys().next().value;
-            if (oldestKey === undefined) break;
-            this.staticChunkCache.delete(oldestKey);
-          }
-        }
+        const staticArr = this._getOrBuildStaticChunk(chunk, world, biome);
         this._appendCachedStaticChunk(staticArr);
 
         // Animated sparkling river foam streaks

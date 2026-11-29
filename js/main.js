@@ -18,6 +18,21 @@ import {
   dropPctToSlider,
   computeAbilityDropOdds,
   createDefaultSettings,
+  BUILDING_DESTRUCTION_BOUNDS,
+  VEHICLE_TUNING_BOUNDS,
+  RACER_TUNING_KEYS,
+  COP_TUNING_KEYS,
+  ABILITY_TUNING_DEFS,
+  ABILITY_TUNING_IDS,
+  createDefaultVehicleTuning,
+  createDefaultAbilityTuning,
+  sanitizeVehicleTuning,
+  sanitizeAbilityTuning,
+  sanitizeClientSettings,
+  sanitizeRoomSettingsPayload,
+  applyHostSettingsToClient,
+  resolveEffectiveVehicleTuning,
+  resolveEffectiveAbilityTuning,
 } from './config.js';
 import { World } from './world.js';
 import { Renderer3D } from './renderer3d.js';
@@ -29,6 +44,21 @@ import { MultiplayerClient } from './multiplayer.js';
 
 const SETTINGS_STORAGE_KEY = 'smashy_kart_settings_v1';
 const BEST_STORAGE_KEY = 'smashy_kart_best_v1';
+const HUD_OVERLAY_MODAL_IDS = [
+  'lobby-modal',
+  'garage-modal',
+  'world-modal',
+  'people-modal',
+  'sound-modal',
+  'install-modal',
+];
+const STUDIO_OVERLAY_MODAL_IDS = [
+  'garage-modal',
+  'world-modal',
+  'people-modal',
+  'sound-modal',
+  'install-modal',
+];
 
 const BIOME_SHORT_LABELS = {
   city: '🏙️ City',
@@ -117,99 +147,37 @@ const SOUND_SLOT_LABELS = {
 };
 
 function loadSavedSettings() {
-  const defaults = createDefaultSettings();
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return defaults;
+    if (!raw) return createDefaultSettings();
     const parsed = JSON.parse(raw);
-    const validCam = ['smashy', 'chase', 'pov'].includes(parsed.cameraMode)
-      ? parsed.cameraMode
-      : defaults.cameraMode;
-    const validGfx = ['high', 'balanced', 'performance'].includes(parsed.graphicsQuality)
-      ? parsed.graphicsQuality
-      : defaults.graphicsQuality;
-    const validUnit = ['mph', 'kmh'].includes(parsed.speedUnit)
-      ? parsed.speedUnit
-      : defaults.speedUnit;
-    const validTouch = ['split', 'buttons', 'joystick'].includes(parsed.touchStyle)
-      ? parsed.touchStyle
-      : defaults.touchStyle;
-    const validHudPreset = ['thumbs', 'claw', 'lefty', 'custom'].includes(parsed.hudLayoutPreset)
-      ? parsed.hudLayoutPreset
-      : defaults.hudLayoutPreset;
-
-    const baseHudLayout = cloneHudLayout(
-      ['thumbs', 'claw', 'lefty'].includes(validHudPreset) ? validHudPreset : 'thumbs'
-    );
-    const mergedHudLayout = {};
-    for (const [wid, defPos] of Object.entries(baseHudLayout)) {
-      const savedPos = parsed.hudLayout?.[wid];
-      if (savedPos && typeof savedPos === 'object') {
-        mergedHudLayout[wid] = {
-          xPct: clampNum(savedPos.xPct, 6, 94, defPos.xPct),
-          yPct: clampNum(savedPos.yPct, 8, 93, defPos.yPct),
-          scale: clampNum(savedPos.scale, 0.7, 1.6, defPos.scale),
-          opacity: clampNum(savedPos.opacity, 0.4, 1.0, defPos.opacity),
-        };
-      } else {
-        mergedHudLayout[wid] = { ...defPos };
+    const clean = sanitizeClientSettings(parsed);
+    if (parsed && typeof parsed === 'object' && !Object.hasOwn(parsed, 'vehicleTuning')) {
+      const migratedTeam = { ...clean.vehicleTuning.racers.team };
+      let migrated = false;
+      for (const k of ['speedMult', 'driftMult', 'massMult', 'scaleMult']) {
+        const b = VEHICLE_TUNING_BOUNDS[k];
+        const v = Number(parsed[k]);
+        if (Number.isFinite(v) && Math.abs(v - b.default) > 1e-6) {
+          migratedTeam[k] = Math.round(Math.max(b.min, Math.min(b.max, v)) * 100) / 100;
+          migrated = true;
+        }
+      }
+      if (migrated) {
+        clean.vehicleTuning = sanitizeVehicleTuning({
+          ...clean.vehicleTuning,
+          racers: { ...clean.vehicleTuning.racers, team: migratedTeam },
+        });
       }
     }
-
-    const rawKeybinds = cloneKeybinds(parsed.keybinds);
-    const mergedKeybinds = {};
-    for (const [act, defCodes] of Object.entries(DEFAULT_KEYBINDS)) {
-      const clean = (rawKeybinds[act] || []).filter((c) => typeof c === 'string' && c.length > 0);
-      mergedKeybinds[act] = clean.length > 0 ? clean : [...defCodes];
-    }
-
-    return {
-      ...defaults,
-      ...parsed,
-      cameraMode: validCam,
-      povFov: Math.round(clampNum(parsed.povFov, 62, 96, defaults.povFov)),
-      cameraShakeMult: clampNum(parsed.cameraShakeMult, 0, 1.5, defaults.cameraShakeMult),
-      graphicsQuality: validGfx,
-      speedUnit: validUnit,
-      touchStyle: validTouch,
-      autoAccelerate: typeof parsed.autoAccelerate === 'boolean' ? parsed.autoAccelerate : defaults.autoAccelerate,
-      invertSteer: Boolean(parsed.invertSteer),
-      steerSensitivity: clampNum(parsed.steerSensitivity, 0.7, 1.4, defaults.steerSensitivity),
-      steerDeadzone: clampNum(parsed.steerDeadzone, 0, 0.22, defaults.steerDeadzone),
-      showTouchControlsDesktop: parsed.showTouchControlsDesktop !== false,
-      showKeyHints: parsed.showKeyHints !== false,
-      showSpeedometer: parsed.showSpeedometer !== false,
-      showMinimap: parsed.showMinimap !== false,
-      showFps: Boolean(parsed.showFps),
-      showQuickCamBtn: parsed.showQuickCamBtn !== false,
-      screenEffects: parsed.screenEffects !== false,
-      haptics: parsed.haptics !== false,
-      soundVolume: clampNum(parsed.soundVolume, 0, 1, defaults.soundVolume),
-      sfxEngineVol: clampNum(parsed.sfxEngineVol, 0, 1, defaults.sfxEngineVol),
-      sfxActionVol: clampNum(parsed.sfxActionVol, 0, 1, defaults.sfxActionVol),
-      hudLayoutPreset: validHudPreset,
-      hudLayout: mergedHudLayout,
-      keybinds: mergedKeybinds,
-      aiCopsEnabled: parsed.aiCopsEnabled !== false,
-      instantCopMissileReload: Boolean(parsed.instantCopMissileReload),
-      playerRole: parsed.playerRole === 'cop' ? 'cop' : 'runner',
-      copVehicleId: COP_VEHICLES.some((c) => c.id === parsed.copVehicleId)
-        ? parsed.copVehicleId
-        : (defaults.copVehicleId || 'cop_heli'),
-      itemBoxDensity: Number(clampNum(parsed.itemBoxDensity, 0.1, 5.0, defaults.itemBoxDensity ?? 1.2).toFixed(2)),
-      sugarBoxRate: Number(clampNum(parsed.sugarBoxRate, 0, 5.0, defaults.sugarBoxRate ?? 1.0).toFixed(2)),
-      nukeKillDoubleOdds: parsed.nukeKillDoubleOdds !== false,
-      enabledItems: { ...defaults.enabledItems, ...(parsed.enabledItems || {}) },
-      itemWeights: cloneItemWeights(parsed.itemWeights),
-      lobbyRules: {
-        ...defaults.lobbyRules,
-        ...(parsed.lobbyRules || {}),
-        allowPlayerCops: parsed.lobbyRules?.allowPlayerCops !== false,
-        shareHostSounds: parsed.lobbyRules?.shareHostSounds !== false,
-      },
-    };
+    clean.speedMult = 1.0;
+    clean.driftMult = 1.0;
+    clean.accelMult = 1.0;
+    clean.massMult = 1.0;
+    clean.scaleMult = 1.0;
+    return clean;
   } catch {
-    return defaults;
+    return createDefaultSettings();
   }
 }
 
@@ -260,10 +228,7 @@ class SmashyKartApp {
     this.canvas = document.getElementById('game-canvas');
     this.renderer = new Renderer3D(this.canvas);
     this.renderer.setGraphicsQuality?.(this.settings.graphicsQuality || 'high');
-    this.world = new World(this.settings.worldSeed, this.settings.biome, {
-      itemBoxDensity: this.settings.itemBoxDensity,
-      sugarBoxRate: this.settings.sugarBoxRate,
-    });
+    this.world = new World(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
     this.abilities = new AbilitySystem(this.settings);
     this.sim = new Simulation(this.world, this.abilities, this.settings);
     this.sound = new SoundManager(this.settings.soundVolume);
@@ -286,6 +251,7 @@ class SmashyKartApp {
     this.remoteAvatarCache = new Map(); // playerId -> dataUrl
     this._wasHost = false;
     this._lobbyHostName = '';
+    this._preRoomSettings = null;
 
     // PWA Install, HUD Layout Editor & Keybind Remapper state
     this.deferredInstallPrompt = null;
@@ -294,6 +260,20 @@ class SmashyKartApp {
     this._hudEditorPrevScreen = null;
     this.listeningKeybind = null; // { action, slotIndex } | null
     this.activeSettingsTab = 'camera';
+    this.activeGarageTab = this.settings.playerRole === 'cop' ? 'cops' : 'racers';
+    this.activeWorldTab = 'world';
+    this.editingOverrideVehicle = {
+      racers: this.settings.vehicleId || 'sedan',
+      cops: this.settings.copVehicleId || 'cop_heli',
+    };
+    const initVeh = VEHICLES.find((v) => v.id === this.settings.vehicleId);
+    this._hasCustomPaint = Boolean(
+      initVeh &&
+      ((this.settings.primaryColor || '').toLowerCase() !== initVeh.color.toLowerCase() ||
+        (this.settings.accentColor || '').toLowerCase() !== initVeh.accent.toLowerCase())
+    );
+    this._useItemPointerDownActive = false;
+    this._lastUseItemPointerDownMs = 0;
 
     // Input state
     this.keys = new Set();
@@ -376,6 +356,20 @@ class SmashyKartApp {
     }
 
     requestAnimationFrame((now) => this._frame(now));
+  }
+
+  _getWorldResetOptions(s = this.settings) {
+    return {
+      itemBoxDensity: clampNum(s?.itemBoxDensity, 0.1, 5.0, 1.2),
+      sugarBoxRate: clampNum(s?.sugarBoxRate, 0.0, 5.0, 1.0),
+      destructibleBuildingsEnabled: Boolean(s?.destructibleBuildingsEnabled),
+      buildingDestructionLevel: clampNum(
+        s?.buildingDestructionLevel,
+        BUILDING_DESTRUCTION_BOUNDS.min,
+        BUILDING_DESTRUCTION_BOUNDS.max,
+        BUILDING_DESTRUCTION_BOUNDS.default
+      ),
+    };
   }
 
   _handleResize() {
@@ -571,7 +565,12 @@ class SmashyKartApp {
         return;
       }
 
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+      if (
+        e.target &&
+        (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')
+      ) {
+        return;
+      }
 
       if (this.editingHudLayout) {
         if (e.code === 'Escape' && !e.repeat) {
@@ -601,10 +600,19 @@ class SmashyKartApp {
       }
 
       if (this._matchesActionCode('pause', e.code) && !e.repeat) {
-        const subModalIds = ['install-modal', 'sound-modal', 'people-modal', 'garage-modal', 'world-modal'];
-        for (const id of subModalIds) {
+        const dismissOrder = [
+          'sound-modal',
+          'install-modal',
+          'settings-modal',
+          'people-modal',
+          'garage-modal',
+          'world-modal',
+          'lobby-modal',
+        ];
+        for (const id of dismissOrder) {
           const el = document.getElementById(id);
           if (el && !el.classList.contains('hidden')) {
+            e.preventDefault();
             el.classList.add('hidden');
             return;
           }
@@ -612,16 +620,9 @@ class SmashyKartApp {
         const settingsModal = document.getElementById('settings-modal');
         if (inMatch && settingsModal) {
           e.preventDefault();
-          const willOpen = settingsModal.classList.contains('hidden');
-          settingsModal.classList.toggle('hidden', !willOpen);
-          if (willOpen) {
-            this.keys.clear();
-            this._clearTouchState();
-          }
-          return;
-        }
-        if (settingsModal && !settingsModal.classList.contains('hidden')) {
-          settingsModal.classList.add('hidden');
+          settingsModal.classList.remove('hidden');
+          this.keys.clear();
+          this._clearTouchState();
           return;
         }
       } else if (this._matchesActionCode('cycleCamera', e.code) && !e.repeat) {
@@ -629,7 +630,7 @@ class SmashyKartApp {
       } else if (this._matchesActionCode('useItem', e.code) && !e.repeat) {
         if (this.mode === 'playing_solo' || this.mode === 'playing_party') {
           e.preventDefault();
-          this.touchUseItemQueueCount = Math.min(8, (this.touchUseItemQueueCount || 0) + 1);
+          this.touchUseItemQueueCount = (this.touchUseItemQueueCount || 0) + 1;
           this.touchUseItemQueued = true;
         }
       } else if (this._matchesActionCode('horn', e.code) && !e.repeat) {
@@ -662,6 +663,8 @@ class SmashyKartApp {
     this.touchGas = false;
     this.touchUseItemQueueCount = 0;
     this.touchUseItemQueued = false;
+    this._useItemPointerDownActive = false;
+    this._lastUseItemPointerDownMs = 0;
     this.joystickPullBrake = false;
     this.joystickTouchId = null;
     this.joystickAxis = 0;
@@ -773,12 +776,34 @@ class SmashyKartApp {
       joyZone.addEventListener('lostpointercapture', endJoy);
     }
 
+    const queueUseItemTap = () => {
+      this.touchUseItemQueueCount = (this.touchUseItemQueueCount || 0) + 1;
+      this.touchUseItemQueued = true;
+    };
     useItemBtn?.addEventListener('pointerdown', (e) => {
       if (this.editingHudLayout) return;
       e.preventDefault();
       e.stopPropagation();
-      this.touchUseItemQueueCount = Math.min(8, (this.touchUseItemQueueCount || 0) + 1);
-      this.touchUseItemQueued = true;
+      this._useItemPointerDownActive = true;
+      this._lastUseItemPointerDownMs = performance.now();
+      queueUseItemTap();
+    });
+    useItemBtn?.addEventListener('pointercancel', () => {
+      this._useItemPointerDownActive = false;
+      this._lastUseItemPointerDownMs = 0;
+    });
+    useItemBtn?.addEventListener('click', (e) => {
+      if (this.editingHudLayout) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const fromRecentPointer =
+        e.detail > 0 &&
+        (this._useItemPointerDownActive ||
+          performance.now() - (this._lastUseItemPointerDownMs || 0) < 450);
+      this._useItemPointerDownActive = false;
+      this._lastUseItemPointerDownMs = 0;
+      if (fromRecentPointer) return;
+      queueUseItemTap();
     });
 
     hornBtn?.addEventListener('pointerdown', (e) => {
@@ -887,11 +912,13 @@ class SmashyKartApp {
         testEntity(rp, 'player');
       }
     } else {
-      // Solo mode: target alive AI cops (or traffic cars if needed)
-      for (let i = 0; i < this.sim.cops.length; i++) {
-        const cop = this.sim.cops[i];
-        if (!cop || cop.wrecked || cop.alive === false) continue;
-        testEntity(cop, 'cop');
+      // Solo mode: target alive AI cops (unless player is a Cop!) or traffic cars
+      if (this.sim.localPlayer?.playerRole !== 'cop') {
+        for (let i = 0; i < this.sim.cops.length; i++) {
+          const cop = this.sim.cops[i];
+          if (!cop || cop.wrecked || cop.alive === false) continue;
+          testEntity(cop, 'cop');
+        }
       }
       if (!bestId) {
         for (let i = 0; i < this.sim.traffic.length; i++) {
@@ -988,7 +1015,7 @@ class SmashyKartApp {
 
     let useItemCount = 0;
     if (this.touchUseItemQueueCount > 0) {
-      useItemCount = Math.min(8, this.touchUseItemQueueCount);
+      useItemCount = Math.max(0, Math.floor(this.touchUseItemQueueCount));
     } else if (this.touchUseItemQueued) {
       useItemCount = 1;
     }
@@ -1114,17 +1141,28 @@ class SmashyKartApp {
     });
   }
 
+  _hideModalsByIds(ids = STUDIO_OVERLAY_MODAL_IDS) {
+    for (const id of ids) {
+      document.getElementById(id)?.classList.add('hidden');
+    }
+  }
+
   _openHudLayoutEditor() {
     const homeEl = document.getElementById('home-screen');
-    const lobbyEl = document.getElementById('lobby-modal');
     const hudEl = document.getElementById('hud');
     const editorEl = document.getElementById('hud-layout-editor');
     if (!editorEl) return;
 
+    const modalHidden = {};
+    for (const id of HUD_OVERLAY_MODAL_IDS) {
+      const mEl = document.getElementById(id);
+      modalHidden[id] = mEl ? mEl.classList.contains('hidden') : true;
+    }
+
     this._hudEditorPrevScreen = {
       homeHidden: homeEl ? homeEl.classList.contains('hidden') : true,
-      lobbyHidden: lobbyEl ? lobbyEl.classList.contains('hidden') : true,
       hudHidden: hudEl ? hudEl.classList.contains('hidden') : true,
+      modalHidden,
     };
 
     if (
@@ -1142,7 +1180,7 @@ class SmashyKartApp {
 
     document.getElementById('settings-modal')?.classList.add('hidden');
     homeEl?.classList.add('hidden');
-    lobbyEl?.classList.add('hidden');
+    this._hideModalsByIds(HUD_OVERLAY_MODAL_IDS);
     hudEl?.classList.remove('hidden');
     editorEl.classList.remove('hidden');
 
@@ -1174,8 +1212,12 @@ class SmashyKartApp {
       if (prev && !prev.homeHidden) {
         document.getElementById('home-screen')?.classList.remove('hidden');
       }
-      if (prev && !prev.lobbyHidden) {
-        document.getElementById('lobby-modal')?.classList.remove('hidden');
+      if (prev?.modalHidden) {
+        for (const id of HUD_OVERLAY_MODAL_IDS) {
+          if (prev.modalHidden[id] === false) {
+            document.getElementById(id)?.classList.remove('hidden');
+          }
+        }
       }
     }
 
@@ -1303,6 +1345,7 @@ class SmashyKartApp {
       const nextIdx = (curIdx + delta + COP_VEHICLES.length) % COP_VEHICLES.length;
       const copVeh = COP_VEHICLES[nextIdx];
       this.settings.copVehicleId = copVeh.id;
+      this.editingOverrideVehicle.cops = copVeh.id;
       saveSettings(this.settings);
       this._refreshAllUiFromSettings();
       if (this.mode === 'attract') this._respawnAttractHero();
@@ -1319,9 +1362,7 @@ class SmashyKartApp {
     const curIdx = Math.max(0, VEHICLES.findIndex((v) => v.id === this.settings.vehicleId));
     const nextIdx = (curIdx + delta + VEHICLES.length) % VEHICLES.length;
     const veh = VEHICLES[nextIdx];
-    this.settings.vehicleId = veh.id;
-    this.settings.primaryColor = veh.color;
-    this.settings.accentColor = veh.accent;
+    this._selectRacerVehicle(veh);
     if (!this.net.roomCode || this.net.isHost) {
       this.settings.lobbyRules.universalVehicleId = veh.id;
     }
@@ -1331,23 +1372,34 @@ class SmashyKartApp {
     // Live-swap 3D hero car & paint right on the Home Screen without resetting the chase!
     if (this.mode === 'attract' && this.sim.localPlayer) {
       const lp = this.sim.localPlayer;
+      const eff = resolveEffectiveVehicleTuning(this.settings, 'runner', veh.id);
       lp.vehicleId = veh.id;
-      lp.primaryColor = veh.color;
-      lp.accentColor = veh.accent;
+      lp.primaryColor = this.settings.primaryColor;
+      lp.accentColor = this.settings.accentColor;
+      const nextMaxHp = Math.round(veh.maxHp * (eff.hpMult || 1.0));
+      lp.maxHp = nextMaxHp;
+      lp.hp = Math.min(nextMaxHp, Math.max(1, lp.hp || nextMaxHp));
       if (lp.characterMode !== 'runner') {
         const isPhotoCar = lp.characterMode === 'photo_car';
-        lp.radius = veh.radius * (this.settings.scaleMult || 1.0);
-        lp.baseSpeed = veh.speed * (isPhotoCar ? 1.03 : 1.0) * (this.settings.speedMult || 1.0);
+        lp.baseRadius = veh.radius;
+        lp.scale = eff.scaleMult || 1.0;
+        lp.baseScale = eff.scaleMult || 1.0;
+        lp.scaleMult = eff.scaleMult || 1.0;
+        lp.radius = veh.radius * lp.scale;
+        lp.baseSpeed = veh.speed * (isPhotoCar ? 1.03 : 1.0) * (eff.speedMult || 1.0);
         lp.maxSpeed = lp.baseSpeed;
-        lp.accel = veh.accel * (isPhotoCar ? 1.08 : 1.0) * (this.settings.accelMult || 1.0);
-        lp.handling = veh.handling * (isPhotoCar ? 1.05 : 1.0);
-        lp.mass = veh.mass * (this.settings.massMult || 1.0);
+        lp.accel = veh.accel * (isPhotoCar ? 1.08 : 1.0) * (eff.accelMult || eff.speedMult || 1.0);
+        lp.handling = veh.handling * (isPhotoCar ? 1.05 : 1.0) * (eff.driftMult || 1.0);
+        lp.mass = veh.mass * (eff.massMult || 1.0);
       }
     }
 
     if (this.net.roomCode) {
       this.net.updateProfile(this._buildLocalNetProfile());
-      if (this.net.isHost) this.net.updateRoomSettings(this.settings);
+      if (this.net.isHost) {
+        this._broadcastHostSettings();
+        this._syncHostRuleChipsUi();
+      }
     }
   }
 
@@ -1408,13 +1460,13 @@ class SmashyKartApp {
       const curIdx = Math.max(0, order.indexOf(this.settings.biome));
       this.settings.biome = order[(curIdx + 1) % order.length];
       saveSettings(this.settings);
-      this.world.reset(this.settings.worldSeed, this.settings.biome, {
-        itemBoxDensity: this.settings.itemBoxDensity,
-        sugarBoxRate: this.settings.sugarBoxRate,
-      });
+      this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
       this._refreshAllUiFromSettings();
       if (this.mode === 'attract') this._respawnAttractHero();
-      if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+      if (this.net.roomCode && this.net.isHost) {
+        this._broadcastHostSettings();
+        this._syncHostRuleChipsUi();
+      }
     });
 
     // Native Install App button + modal
@@ -1459,6 +1511,7 @@ class SmashyKartApp {
       this.sound.unlock();
       this.settings.playerRole = 'cop';
       this.settings.copVehicleId = cid;
+      this.editingOverrideVehicle.cops = cid;
       saveSettings(this.settings);
       this._refreshAllUiFromSettings();
       if (this.mode === 'attract') this._respawnAttractHero();
@@ -1484,7 +1537,10 @@ class SmashyKartApp {
       if (this.mode === 'attract') this._respawnAttractHero();
       if (this.net.roomCode) {
         this.net.updateProfile(this._buildLocalNetProfile());
-        if (this.net.isHost) this.net.updateRoomSettings(this.settings);
+        if (this.net.isHost) {
+          this._broadcastHostSettings();
+          this._syncHostRuleChipsUi();
+        }
       }
     };
 
@@ -1497,14 +1553,20 @@ class SmashyKartApp {
       });
     }
 
-    // Open modals
+    // Open unified studio editors (cross-modal switching without z-index stacking)
+    document.querySelectorAll('[data-open-editor]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.sound.unlock();
+        this._openEditor(btn.dataset.openEditor);
+      });
+    });
+
+    // Open modals (elements carrying data-open-editor handle navigation via _openEditor above)
     document.querySelectorAll('[data-open-modal]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.dataset.openEditor) return;
         const modalId = btn.dataset.openModal;
-        document.getElementById(modalId)?.classList.remove('hidden');
-        if (modalId === 'sound-modal') {
-          this._renderSoundSlots();
-        }
+        this._openModal(modalId);
       });
     });
 
@@ -1567,6 +1629,93 @@ class SmashyKartApp {
     document.getElementById('btn-back-home')?.addEventListener('click', () => {
       if (this.net.roomCode) this.net.leaveRoom();
       this._exitToMainMenu();
+    });
+  }
+
+  _openModal(modalId, opts = {}) {
+    if (modalId === 'garage-modal') {
+      const tab = opts.tab || (this.settings.playerRole === 'cop' ? 'cops' : 'racers');
+      this._openEditor(`garage:${tab}`);
+      return;
+    }
+    if (modalId === 'world-modal') {
+      const tab = opts.tab || this.activeWorldTab || 'world';
+      this._openEditor(`world:${tab}`);
+      return;
+    }
+    if (modalId === 'lobby-modal') {
+      this._openEditor('lobby');
+      return;
+    }
+    document.getElementById(modalId)?.classList.remove('hidden');
+    if (modalId === 'sound-modal') {
+      this._renderSoundSlots();
+    }
+  }
+
+  _openEditor(spec = 'garage') {
+    const raw = String(spec || 'garage');
+    const [target, subTab] = raw.split(':');
+    const garageModal = document.getElementById('garage-modal');
+    const worldModal = document.getElementById('world-modal');
+
+    if (target === 'lobby') {
+      garageModal?.classList.add('hidden');
+      worldModal?.classList.add('hidden');
+      this._openLobbyModal();
+      return;
+    }
+
+    if (target === 'garage') {
+      worldModal?.classList.add('hidden');
+      const tab = subTab === 'cops' || subTab === 'racers'
+        ? subTab
+        : (this.settings.playerRole === 'cop' ? 'cops' : 'racers');
+      this._setGarageTab(tab);
+      this._syncGarageTuningUi();
+      garageModal?.classList.remove('hidden');
+      return;
+    }
+
+    if (target === 'world') {
+      garageModal?.classList.add('hidden');
+      const tab = subTab === 'abilities' || subTab === 'world' ? subTab : 'world';
+      this._setWorldTab(tab);
+      this._renderAbilityTuning();
+      this._renderAbilityMixer();
+      worldModal?.classList.remove('hidden');
+    }
+  }
+
+  _setGarageTab(tabId) {
+    const tab = tabId === 'cops' ? 'cops' : 'racers';
+    this.activeGarageTab = tab;
+    document.querySelectorAll('#garage-tabs [data-gtab]').forEach((btn) => {
+      const active = btn.dataset.gtab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-gtab-pane]').forEach((pane) => {
+      pane.classList.toggle('hidden', pane.dataset.gtabPane !== tab);
+    });
+    document.querySelectorAll('#garage-modal .editor-nav-pill').forEach((pill) => {
+      pill.classList.toggle('active', pill.dataset.openEditor === `garage:${tab}`);
+    });
+  }
+
+  _setWorldTab(tabId) {
+    const tab = tabId === 'abilities' ? 'abilities' : 'world';
+    this.activeWorldTab = tab;
+    document.querySelectorAll('#world-tabs [data-wtab]').forEach((btn) => {
+      const active = btn.dataset.wtab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-wtab-pane]').forEach((pane) => {
+      pane.classList.toggle('hidden', pane.dataset.wtabPane !== tab);
+    });
+    document.querySelectorAll('#world-modal .editor-nav-pill').forEach((pill) => {
+      pill.classList.toggle('active', pill.dataset.openEditor === `world:${tab}`);
     });
   }
 
@@ -2299,169 +2448,400 @@ class SmashyKartApp {
     }
   }
 
+  _isGuestStatsLocked() {
+    return Boolean(this.net.roomCode && !this.net.isHost && this.settings.lobbyRules?.lockStats !== false);
+  }
+
+  _isGuestWorldLocked() {
+    return Boolean(this.net.roomCode && !this.net.isHost);
+  }
+
+  _broadcastHostSettings() {
+    if (!this.net.roomCode || !this.net.isHost) return;
+    this.net.updateRoomSettings(this.settings);
+    if (this.net.roomState) {
+      this.net.roomState.settings = sanitizeRoomSettingsPayload(
+        this.net.roomState.settings,
+        this.settings
+      );
+    }
+  }
+
+  _syncHostRuleChipsUi() {
+    if (!this.net.roomCode || !this.net.isHost) return;
+    const hostChipsEl = document.getElementById('host-active-rules-chips');
+    if (hostChipsEl) {
+      hostChipsEl.innerHTML = this._buildRoomRuleChipsHtml(this.settings);
+    }
+  }
+
+  _areAiCopsActive(src = null) {
+    const simS = src || this.sim?.settings;
+    const aiEnabled = (simS?.aiCopsEnabled ?? this.settings.aiCopsEnabled) !== false;
+    const civOnly = Boolean(simS?.civilianOnlyAi ?? this.settings.civilianOnlyAi);
+    return aiEnabled && !civOnly;
+  }
+
+  _commitSettingsChange({ respawnAttract = false, resetWorld = false } = {}) {
+    saveSettings(this.settings);
+    if (resetWorld) {
+      this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
+    } else {
+      this.world?.updateOptions?.(this._getWorldResetOptions());
+    }
+    this.sim.updateSettings(this.settings);
+    this.abilities.updateSettings(this.settings);
+    this._refreshAllUiFromSettings();
+    if (respawnAttract && this.mode === 'attract') {
+      this._respawnAttractHero();
+    }
+    if (this.net.roomCode && this.net.isHost) {
+      this._broadcastHostSettings();
+      this._syncHostRuleChipsUi();
+      if (this.net.roomState && !document.getElementById('lobby-modal')?.classList.contains('hidden')) {
+        this._renderLobbyRoom(this.net.roomState);
+      }
+    }
+  }
+
+  _syncUniversalRulesFromRacersTeam() {
+    if (this.net.roomCode && !this.net.isHost) return;
+    const team = this.settings.vehicleTuning?.racers?.team || {};
+    if (!this.settings.lobbyRules) this.settings.lobbyRules = {};
+    this.settings.lobbyRules.universalSpeedMult = Number(clampNum(team.speedMult, 0.6, 1.7, 1.0).toFixed(2));
+    this.settings.lobbyRules.universalDriftMult = Number(clampNum(team.driftMult, 0.6, 1.7, 1.0).toFixed(2));
+    this.settings.lobbyRules.universalMassMult = Number(clampNum(team.massMult, 0.6, 1.9, 1.0).toFixed(2));
+    this.settings.lobbyRules.universalScaleMult = Number(clampNum(team.scaleMult, 0.65, 1.7, 1.0).toFixed(2));
+  }
+
+  _formatTuningValue(key, val, suffix = '') {
+    const b = VEHICLE_TUNING_BOUNDS[key];
+    if (b?.unit === 's') {
+      return `${Number(val).toFixed(1)}s${suffix}`;
+    }
+    return `${Math.round(Number(val) * 100)}%${suffix}`;
+  }
+
   _bindGarageAndWorld() {
+    // Tab switchers (do NOT alter playerRole)
+    document.getElementById('garage-tabs')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-gtab]');
+      if (!btn) return;
+      this._setGarageTab(btn.dataset.gtab);
+    });
+
+    document.getElementById('world-tabs')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-wtab]');
+      if (!btn) return;
+      this._setWorldTab(btn.dataset.wtab);
+    });
+
     // Paint swatches
     const swatchBox = document.getElementById('paint-swatches');
-    swatchBox.innerHTML = '';
-    for (const [prim, acc] of PAINT_SWATCHES) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'swatch-dot';
-      btn.style.background = `linear-gradient(135deg, ${prim} 60%, ${acc} 60%)`;
-      btn.addEventListener('click', () => {
-        this.settings.primaryColor = prim;
-        this.settings.accentColor = acc;
-        saveSettings(this.settings);
-        this._refreshAllUiFromSettings();
-        if (this.mode === 'attract') this._respawnAttractHero();
-        if (this.net.roomCode) this.net.updateProfile(this._buildLocalNetProfile());
-      });
-      swatchBox.appendChild(btn);
+    if (swatchBox) {
+      swatchBox.innerHTML = '';
+      for (const [prim, acc] of PAINT_SWATCHES) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'swatch-dot';
+        btn.style.background = `linear-gradient(135deg, ${prim} 60%, ${acc} 60%)`;
+        btn.addEventListener('click', () => {
+          this._hasCustomPaint = true;
+          this.settings.primaryColor = prim;
+          this.settings.accentColor = acc;
+          saveSettings(this.settings);
+          this._refreshAllUiFromSettings();
+          if (this.mode === 'attract') this._respawnAttractHero();
+          if (this.net.roomCode) this.net.updateProfile(this._buildLocalNetProfile());
+        });
+        swatchBox.appendChild(btn);
+      }
     }
 
     const pColor = document.getElementById('inp-primary-color');
     const aColor = document.getElementById('inp-accent-color');
-    pColor.addEventListener('input', () => {
+    pColor?.addEventListener('input', () => {
+      this._hasCustomPaint = true;
       this.settings.primaryColor = pColor.value;
       saveSettings(this.settings);
       if (this.mode === 'attract') this._respawnAttractHero();
       if (this.net.roomCode) this.net.updateProfile(this._buildLocalNetProfile());
     });
-    aColor.addEventListener('input', () => {
+    aColor?.addEventListener('input', () => {
+      this._hasCustomPaint = true;
       this.settings.accentColor = aColor.value;
       saveSettings(this.settings);
       if (this.mode === 'attract') this._respawnAttractHero();
       if (this.net.roomCode) this.net.updateProfile(this._buildLocalNetProfile());
     });
 
-    // Garage stat sliders
-    const universalRuleKeyMap = {
-      speedMult: 'universalSpeedMult',
-      driftMult: 'universalDriftMult',
-      massMult: 'universalMassMult',
-      scaleMult: 'universalScaleMult',
+    // Racers Team-Wide Sliders -> vehicleTuning.racers.team
+    const racerTeamSliderMap = {
+      'rng-speed-mult': 'speedMult',
+      'rng-drift-mult': 'driftMult',
+      'rng-mass-mult': 'massMult',
+      'rng-scale-mult': 'scaleMult',
+      'rng-racer-hp-mult': 'hpMult',
     };
-    const hostWorldKeys = new Set(['copIntensity', 'startStars', 'gravityMult']);
-    const bindSlider = (id, key, fmt) => {
-      const el = document.getElementById(id);
-      el.addEventListener('input', () => {
-        if (this.net.roomCode && !this.net.isHost) {
-          if (hostWorldKeys.has(key)) {
-            this._refreshAllUiFromSettings();
-            this._showChaosToast('🔒 World settings are controlled by the Lobby Host!');
-            return;
-          }
-          if (key in universalRuleKeyMap && this.settings.lobbyRules?.lockStats !== false) {
-            this._refreshAllUiFromSettings();
-            this._showChaosToast('🔒 Car stats are locked by the Lobby Manager!');
-            return;
-          }
+    for (const [elId, key] of Object.entries(racerTeamSliderMap)) {
+      const el = document.getElementById(elId);
+      el?.addEventListener('input', () => {
+        if (this._isGuestStatsLocked()) {
+          this._refreshAllUiFromSettings();
+          this._showChaosToast('🔒 Car stats are locked by the Lobby Manager!');
+          return;
         }
-        const v = Number(el.value);
-        this.settings[key] = v;
-        if ((!this.net.roomCode || this.net.isHost) && universalRuleKeyMap[key]) {
-          if (!this.settings.lobbyRules) this.settings.lobbyRules = {};
-          this.settings.lobbyRules[universalRuleKeyMap[key]] = v;
-        }
-        saveSettings(this.settings);
-        this._refreshAllUiFromSettings();
-        if (this.mode === 'attract') this._respawnAttractHero();
-        if (this.net.roomCode && this.net.isHost) {
-          this.net.updateRoomSettings(this.settings);
-          if (this.net.roomState && !document.getElementById('lobby-modal')?.classList.contains('hidden')) {
-            this._renderLobbyRoom(this.net.roomState);
-          }
-        }
+        const b = VEHICLE_TUNING_BOUNDS[key];
+        const v = Number(clampNum(el.value, b.min, b.max, b.default).toFixed(2));
+        const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+        this.settings.vehicleTuning = sanitizeVehicleTuning({
+          ...curVt,
+          racers: {
+            ...curVt.racers,
+            team: { ...curVt.racers.team, [key]: v },
+          },
+        });
+        this.settings.speedMult = 1.0;
+        this.settings.driftMult = 1.0;
+        this.settings.accelMult = 1.0;
+        this.settings.massMult = 1.0;
+        this.settings.scaleMult = 1.0;
+        this._syncUniversalRulesFromRacersTeam();
+        this._commitSettingsChange({ respawnAttract: true });
       });
-      return fmt;
-    };
+    }
 
-    bindSlider('rng-speed-mult', 'speedMult');
-    bindSlider('rng-drift-mult', 'driftMult');
-    bindSlider('rng-mass-mult', 'massMult');
-    bindSlider('rng-scale-mult', 'scaleMult');
-
-    // 1-Tap Garage Tuning Presets
+    // 1-Tap Racers Tuning Presets
     const GARAGE_PRESETS = {
-      balanced: { speedMult: 1.0, driftMult: 1.0, massMult: 1.0, scaleMult: 1.0, accelMult: 1.0 },
-      drift:    { speedMult: 1.15, driftMult: 1.45, massMult: 0.85, scaleMult: 0.95, accelMult: 1.2 },
-      speed:    { speedMult: 1.5, driftMult: 1.15, massMult: 0.9, scaleMult: 0.95, accelMult: 1.35 },
-      tank:     { speedMult: 0.95, driftMult: 0.85, massMult: 1.7, scaleMult: 1.35, accelMult: 1.0 },
+      balanced: { speedMult: 1.0, driftMult: 1.0, massMult: 1.0, scaleMult: 1.0, hpMult: 1.0 },
+      drift:    { speedMult: 1.15, driftMult: 1.45, massMult: 0.85, scaleMult: 0.95, hpMult: 0.95 },
+      speed:    { speedMult: 1.5, driftMult: 1.15, massMult: 0.9, scaleMult: 0.95, hpMult: 0.9 },
+      tank:     { speedMult: 0.95, driftMult: 0.85, massMult: 1.7, scaleMult: 1.35, hpMult: 1.6 },
     };
 
     const applyGaragePreset = (presetKey) => {
       const vals = GARAGE_PRESETS[presetKey];
       if (!vals) return;
-      if (this.net.roomCode && !this.net.isHost && this.settings.lobbyRules?.lockStats !== false) {
+      if (this._isGuestStatsLocked()) {
         this._refreshAllUiFromSettings();
         this._showChaosToast('🔒 Car stats are locked by the Lobby Manager!');
         return;
       }
-      Object.assign(this.settings, vals);
-      if (!this.net.roomCode || this.net.isHost) {
-        if (!this.settings.lobbyRules) this.settings.lobbyRules = {};
-        this.settings.lobbyRules.universalSpeedMult = vals.speedMult;
-        this.settings.lobbyRules.universalDriftMult = vals.driftMult;
-        this.settings.lobbyRules.universalMassMult = vals.massMult;
-        this.settings.lobbyRules.universalScaleMult = vals.scaleMult;
-      }
-      saveSettings(this.settings);
-      this._refreshAllUiFromSettings();
-      if (this.mode === 'attract') this._respawnAttractHero();
-      if (this.net.roomCode && this.net.isHost) {
-        this.net.updateRoomSettings(this.settings);
-        if (this.net.roomState && !document.getElementById('lobby-modal')?.classList.contains('hidden')) {
-          this._renderLobbyRoom(this.net.roomState);
-        }
-      }
+      const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+      this.settings.vehicleTuning = sanitizeVehicleTuning({
+        ...curVt,
+        racers: {
+          ...curVt.racers,
+          team: { ...curVt.racers.team, ...vals },
+        },
+      });
+      this.settings.speedMult = 1.0;
+      this.settings.driftMult = 1.0;
+      this.settings.accelMult = 1.0;
+      this.settings.massMult = 1.0;
+      this.settings.scaleMult = 1.0;
+      this._syncUniversalRulesFromRacersTeam();
+      this._commitSettingsChange({ respawnAttract: true });
     };
 
-    document.getElementById('garage-preset-btns').addEventListener('click', (e) => {
+    document.getElementById('garage-preset-btns')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-gpreset]');
       if (!btn) return;
       applyGaragePreset(btn.dataset.gpreset);
     });
 
-    document.getElementById('btn-reset-garage').addEventListener('click', () => {
-      applyGaragePreset('balanced');
+    document.getElementById('btn-reset-garage')?.addEventListener('click', () => {
+      if (this._isGuestStatsLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Car stats are locked by the Lobby Manager!');
+        return;
+      }
+      const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+      const defaults = createDefaultVehicleTuning();
+      this.settings.vehicleTuning = sanitizeVehicleTuning({
+        ...curVt,
+        racers: { team: { ...defaults.racers.team }, perVehicle: {} },
+      });
+      this.settings.speedMult = 1.0;
+      this.settings.driftMult = 1.0;
+      this.settings.accelMult = 1.0;
+      this.settings.massMult = 1.0;
+      this.settings.scaleMult = 1.0;
+      this._syncUniversalRulesFromRacersTeam();
+      this._commitSettingsChange({ respawnAttract: true });
+      this._showChaosToast('↺ Racers team & overrides reset to default!');
+    });
+
+    // Racers Per-Vehicle Override Selector & Sliders
+    document.getElementById('sel-racer-override')?.addEventListener('change', (e) => {
+      const vid = e.target.value;
+      if (VEHICLES.some((v) => v.id === vid)) {
+        this.editingOverrideVehicle.racers = vid;
+        this._syncGarageTuningUi();
+      }
+    });
+
+    document.querySelectorAll('[data-racer-ov-key]').forEach((el) => {
+      el.addEventListener('input', () => {
+        if (this._isGuestStatsLocked()) {
+          this._refreshAllUiFromSettings();
+          this._showChaosToast('🔒 Car stats are locked by the Lobby Manager!');
+          return;
+        }
+        const key = el.dataset.racerOvKey;
+        const b = VEHICLE_TUNING_BOUNDS[key];
+        if (!b) return;
+        const vid = this.editingOverrideVehicle?.racers || this.settings.vehicleId || 'sedan';
+        const v = Number(clampNum(el.value, b.min, b.max, b.default).toFixed(2));
+        const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+        const nextPer = {
+          ...curVt.racers.perVehicle,
+          [vid]: { ...(curVt.racers.perVehicle[vid] || {}), [key]: v },
+        };
+        this.settings.vehicleTuning = sanitizeVehicleTuning({
+          ...curVt,
+          racers: { ...curVt.racers, perVehicle: nextPer },
+        });
+        this._commitSettingsChange({ respawnAttract: true });
+      });
+    });
+
+    document.getElementById('btn-reset-racer-override')?.addEventListener('click', () => {
+      if (this._isGuestStatsLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Car stats are locked by the Lobby Manager!');
+        return;
+      }
+      const vid = this.editingOverrideVehicle?.racers || this.settings.vehicleId || 'sedan';
+      const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+      const nextPer = { ...(curVt.racers.perVehicle || {}) };
+      delete nextPer[vid];
+      this.settings.vehicleTuning = sanitizeVehicleTuning({
+        ...curVt,
+        racers: { ...curVt.racers, perVehicle: nextPer },
+      });
+      this._commitSettingsChange({ respawnAttract: true });
+      this._showChaosToast('↺ Vehicle override cleared — inheriting Racers team stats!');
+    });
+
+    // Cop Cars Team-Wide Sliders & Reset
+    document.querySelectorAll('[data-cop-team-key]').forEach((el) => {
+      el.addEventListener('input', () => {
+        if (this._isGuestStatsLocked()) {
+          this._refreshAllUiFromSettings();
+          this._showChaosToast('🔒 Cop Car stats are locked by the Lobby Manager!');
+          return;
+        }
+        const key = el.dataset.copTeamKey;
+        const b = VEHICLE_TUNING_BOUNDS[key];
+        if (!b) return;
+        const decimals = b.unit === 's' ? 1 : 2;
+        const v = Number(clampNum(el.value, b.min, b.max, b.default).toFixed(decimals));
+        const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+        this.settings.vehicleTuning = sanitizeVehicleTuning({
+          ...curVt,
+          cops: {
+            ...curVt.cops,
+            team: { ...curVt.cops.team, [key]: v },
+          },
+        });
+        this._commitSettingsChange({ respawnAttract: this.settings.playerRole === 'cop' });
+      });
+    });
+
+    document.getElementById('btn-reset-cop-team')?.addEventListener('click', () => {
+      if (this._isGuestStatsLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Cop Car stats are locked by the Lobby Manager!');
+        return;
+      }
+      const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+      const defaults = createDefaultVehicleTuning();
+      this.settings.vehicleTuning = sanitizeVehicleTuning({
+        ...curVt,
+        cops: { team: { ...defaults.cops.team }, perVehicle: {} },
+      });
+      this._commitSettingsChange({ respawnAttract: this.settings.playerRole === 'cop' });
+      this._showChaosToast('↺ Cop Cars team & overrides reset to default!');
+    });
+
+    // Cop Cars Per-Vehicle Override Selector & Sliders
+    document.getElementById('sel-cop-override')?.addEventListener('change', (e) => {
+      const cid = e.target.value;
+      if (COP_VEHICLES.some((c) => c.id === cid)) {
+        this.editingOverrideVehicle.cops = cid;
+        this._syncGarageTuningUi();
+      }
+    });
+
+    document.querySelectorAll('[data-cop-ov-key]').forEach((el) => {
+      el.addEventListener('input', () => {
+        if (this._isGuestStatsLocked()) {
+          this._refreshAllUiFromSettings();
+          this._showChaosToast('🔒 Cop Car stats are locked by the Lobby Manager!');
+          return;
+        }
+        const key = el.dataset.copOvKey;
+        const b = VEHICLE_TUNING_BOUNDS[key];
+        if (!b) return;
+        const cid = this.editingOverrideVehicle?.cops || this.settings.copVehicleId || 'cop_heli';
+        const decimals = b.unit === 's' ? 1 : 2;
+        const v = Number(clampNum(el.value, b.min, b.max, b.default).toFixed(decimals));
+        const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+        const nextPer = {
+          ...curVt.cops.perVehicle,
+          [cid]: { ...(curVt.cops.perVehicle[cid] || {}), [key]: v },
+        };
+        this.settings.vehicleTuning = sanitizeVehicleTuning({
+          ...curVt,
+          cops: { ...curVt.cops, perVehicle: nextPer },
+        });
+        this._commitSettingsChange({ respawnAttract: this.settings.playerRole === 'cop' });
+      });
+    });
+
+    document.getElementById('btn-reset-cop-override')?.addEventListener('click', () => {
+      if (this._isGuestStatsLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Cop Car stats are locked by the Lobby Manager!');
+        return;
+      }
+      const cid = this.editingOverrideVehicle?.cops || this.settings.copVehicleId || 'cop_heli';
+      const curVt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+      const nextPer = { ...(curVt.cops.perVehicle || {}) };
+      delete nextPer[cid];
+      this.settings.vehicleTuning = sanitizeVehicleTuning({
+        ...curVt,
+        cops: { ...curVt.cops, perVehicle: nextPer },
+      });
+      this._commitSettingsChange({ respawnAttract: this.settings.playerRole === 'cop' });
+      this._showChaosToast('↺ Cop Car override cleared — inheriting Cop team stats!');
     });
 
     // World & Map controls
-    document.getElementById('biome-btns').addEventListener('click', (e) => {
+    document.getElementById('biome-btns')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-biome]');
       if (!btn) return;
-      if (this.net.roomCode && !this.net.isHost) {
+      if (this._isGuestWorldLocked()) {
         this._showChaosToast('🔒 Map is controlled by the Lobby Host!');
         return;
       }
       this.settings.biome = btn.dataset.biome;
-      saveSettings(this.settings);
-      this.world.reset(this.settings.worldSeed, this.settings.biome, {
-        itemBoxDensity: this.settings.itemBoxDensity,
-        sugarBoxRate: this.settings.sugarBoxRate,
-      });
-      this._refreshAllUiFromSettings();
-      if (this.mode === 'attract') this._respawnAttractHero();
-      if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+      this._commitSettingsChange({ resetWorld: true, respawnAttract: true });
     });
 
     document.getElementById('chk-ai-cops')?.addEventListener('change', (e) => {
-      if (this.net.roomCode && !this.net.isHost) {
+      if (this._isGuestWorldLocked()) {
         this._refreshAllUiFromSettings();
         this._showChaosToast('🔒 AI Police setting is controlled by the Lobby Host!');
         return;
       }
       this.settings.aiCopsEnabled = Boolean(e.target.checked);
-      saveSettings(this.settings);
-      this.sim.updateSettings(this.settings);
       if (!this.settings.aiCopsEnabled) {
         this.sim.cops.length = 0;
         if (this.sim.localPlayer) this.sim.localPlayer.bustedProgress = 0;
-      } else if (this.mode === 'attract') {
-        this._respawnAttractHero();
       }
-      this._refreshAllUiFromSettings();
-      if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+      this._commitSettingsChange({ respawnAttract: Boolean(this.settings.aiCopsEnabled && !this.settings.civilianOnlyAi) });
       this._showChaosToast(
         this.settings.aiCopsEnabled
           ? '🚔 AI Police Chase turned ON!'
@@ -2469,98 +2849,504 @@ class SmashyKartApp {
       );
     });
 
+    document.getElementById('chk-civilian-only-ai')?.addEventListener('change', (e) => {
+      if (this._isGuestWorldLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Civilian-Only AI mode is controlled by the Lobby Host!');
+        return;
+      }
+      this.settings.civilianOnlyAi = Boolean(e.target.checked);
+      if (this.settings.civilianOnlyAi) {
+        this.sim.cops.length = 0;
+        this.sim.traffic = (this.sim.traffic || []).filter((car) => car && !car.isOutlaw);
+        if (this.sim.localPlayer) this.sim.localPlayer.bustedProgress = 0;
+      }
+      this._commitSettingsChange({ respawnAttract: true });
+      this._showChaosToast(
+        this.settings.civilianOnlyAi
+          ? '🚗 Civilian-Only AI Mode ON — Traffic & human players only!'
+          : '🚔 Normal AI Police & Outlaws restored!'
+      );
+    });
+
+    document.getElementById('chk-destructible-buildings')?.addEventListener('change', (e) => {
+      if (this._isGuestWorldLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Destructible Buildings are controlled by the Lobby Host!');
+        return;
+      }
+      this.settings.destructibleBuildingsEnabled = Boolean(e.target.checked);
+      this._commitSettingsChange({ resetWorld: true, respawnAttract: true });
+      this._showChaosToast(
+        this.settings.destructibleBuildingsEnabled
+          ? '🏚️ Destructible Buildings turned ON!'
+          : '🏢 Buildings set to Solid (Indestructible)'
+      );
+    });
+
+    const destructRng = document.getElementById('rng-building-destruction');
+    destructRng?.addEventListener('input', () => {
+      if (this._isGuestWorldLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Destructible Buildings are controlled by the Lobby Host!');
+        return;
+      }
+      const b = BUILDING_DESTRUCTION_BOUNDS;
+      this.settings.buildingDestructionLevel = Number(clampNum(destructRng.value, b.min, b.max, b.default).toFixed(2));
+      this._commitSettingsChange({ resetWorld: false });
+    });
+
+    document.getElementById('building-destruction-presets')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-destruct-preset]');
+      if (!btn) return;
+      if (this._isGuestWorldLocked()) {
+        this._showChaosToast('🔒 Destructible Buildings are controlled by the Lobby Host!');
+        return;
+      }
+      const b = BUILDING_DESTRUCTION_BOUNDS;
+      this.settings.destructibleBuildingsEnabled = true;
+      this.settings.buildingDestructionLevel = Number(clampNum(btn.dataset.destructPreset, b.min, b.max, b.default).toFixed(2));
+      this._commitSettingsChange({ resetWorld: true, respawnAttract: true });
+    });
+
     const onInstantReloadToggle = (e) => {
-      if (this.net.roomCode && !this.net.isHost) {
+      if (this._isGuestWorldLocked()) {
         this._refreshAllUiFromSettings();
         this._showChaosToast('🔒 Instant Missile Reload is controlled by the Lobby Host!');
         return;
       }
       this.settings.instantCopMissileReload = Boolean(e.target.checked);
-      saveSettings(this.settings);
-      this.sim.updateSettings(this.settings);
-      this.abilities.updateSettings(this.settings);
       if (this.settings.instantCopMissileReload && this.sim.localPlayer) {
         this.sim.localPlayer.copMissileCooldown = 0;
       }
-      if (this.net.roomState?.settings) {
-        this.net.roomState.settings.instantCopMissileReload = this.settings.instantCopMissileReload;
-      }
-      this._refreshAllUiFromSettings();
-      if (this.net.roomCode && this.net.isHost) {
-        this.net.updateRoomSettings(this.settings);
-        if (this.net.roomState && !document.getElementById('lobby-modal')?.classList.contains('hidden')) {
-          this._renderLobbyRoom(this.net.roomState);
-        }
-      }
+      this._commitSettingsChange();
       this._showChaosToast(
         this.settings.instantCopMissileReload
           ? '⚡ Instant Heli & Tank Missile Reload ON — shoot as fast as you tap!'
-          : '⏳ Heli & Tank Missile Reload back to 2.0s'
+          : '⏳ Heli & Tank Missile Reload back to configured speed'
       );
     };
     document.getElementById('chk-instant-cop-reload')?.addEventListener('change', onInstantReloadToggle);
     document.getElementById('chk-garage-instant-reload')?.addEventListener('change', onInstantReloadToggle);
 
-    bindSlider('rng-cop-intensity', 'copIntensity');
-    bindSlider('rng-start-stars', 'startStars');
-    bindSlider('rng-gravity', 'gravityMult');
+    const bindWorldSlider = (id, key, lo, hi, fallback, decimals = 2) => {
+      const el = document.getElementById(id);
+      el?.addEventListener('input', () => {
+        if (this._isGuestWorldLocked()) {
+          this._refreshAllUiFromSettings();
+          this._showChaosToast('🔒 World settings are controlled by the Lobby Host!');
+          return;
+        }
+        this.settings[key] = Number(clampNum(el.value, lo, hi, fallback).toFixed(decimals));
+        this._commitSettingsChange();
+      });
+    };
 
-    document.getElementById('rng-box-density').addEventListener('input', (e) => {
-      if (this.net.roomCode && !this.net.isHost) {
+    bindWorldSlider('rng-cop-intensity', 'copIntensity', 0.4, 2.0, 1.0, 2);
+    bindWorldSlider('rng-start-stars', 'startStars', 1, 5, 1, 0);
+    bindWorldSlider('rng-gravity', 'gravityMult', 0.4, 1.6, 1.0, 2);
+
+    document.getElementById('rng-box-density')?.addEventListener('input', (e) => {
+      if (this._isGuestWorldLocked()) {
         this._refreshAllUiFromSettings();
         this._showChaosToast('🔒 Drop rates & map settings are controlled by the Lobby Host!');
         return;
       }
       this.settings.itemBoxDensity = Number(clampNum(e.target.value, 0.1, 5.0, 1.2).toFixed(2));
-      saveSettings(this.settings);
-      this.world.reset(this.settings.worldSeed, this.settings.biome, {
-        itemBoxDensity: this.settings.itemBoxDensity,
-        sugarBoxRate: this.settings.sugarBoxRate,
-      });
-      this._refreshAllUiFromSettings();
-      if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+      this._commitSettingsChange({ resetWorld: true });
     });
 
     document.getElementById('rng-sugar-rate')?.addEventListener('input', (e) => {
-      if (this.net.roomCode && !this.net.isHost) {
+      if (this._isGuestWorldLocked()) {
         this._refreshAllUiFromSettings();
         this._showChaosToast('🔒 Drop rates & map settings are controlled by the Lobby Host!');
         return;
       }
       this.settings.sugarBoxRate = Number(clampNum(e.target.value, 0, 5.0, 1.0).toFixed(2));
-      saveSettings(this.settings);
-      this.world.reset(this.settings.worldSeed, this.settings.biome, {
-        itemBoxDensity: this.settings.itemBoxDensity,
-        sugarBoxRate: this.settings.sugarBoxRate,
-      });
-      this._refreshAllUiFromSettings();
-      if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+      this._commitSettingsChange({ resetWorld: true });
     });
 
     document.getElementById('ability-rate-presets')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-rpreset]');
       if (!btn) return;
-      if (this.net.roomCode && !this.net.isHost) {
+      if (this._isGuestWorldLocked()) {
         this._showChaosToast('🔒 Ability drop rates are controlled by the Lobby Host!');
         return;
       }
       this._applyAbilityRatePreset(btn.dataset.rpreset);
     });
 
-    document.getElementById('camera-mode-btns').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-cam]');
-      if (!btn) return;
-      this._setCameraMode(btn.dataset.cam, false);
+    document.getElementById('btn-reset-ability-tuning')?.addEventListener('click', () => {
+      if (this._isGuestWorldLocked()) {
+        this._showChaosToast('🔒 Ability tuning is controlled by the Lobby Host!');
+        return;
+      }
+      this.settings.abilityTuning = createDefaultAbilityTuning();
+      this._commitSettingsChange();
+      this._showChaosToast('↺ All 9 ability tunings reset to default!');
+    });
+  }
+
+  _syncGarageTuningUi() {
+    const s = this.settings;
+    const vt = sanitizeVehicleTuning(s.vehicleTuning);
+    const inGuestRoom = Boolean(this.net.roomCode && !this.net.isHost);
+    const rules = s.lobbyRules || {};
+    const guestStatsLocked = this._isGuestStatsLocked();
+    const lockSuffix = guestStatsLocked ? ' 🔒' : '';
+
+    const carLocked = inGuestRoom && rules.allowCarChoice === false;
+    const modeLocked = inGuestRoom && rules.allowModeChoice === false;
+    const copsLocked = inGuestRoom && rules.allowPlayerCops === false;
+
+    document.getElementById('vehicle-grid')?.classList.toggle('locked-ctrl', carLocked);
+    document.querySelectorAll('#vehicle-grid .vehicle-card').forEach((card) => {
+      card.disabled = carLocked;
+    });
+    document.getElementById('cop-vehicle-grid')?.classList.toggle('locked-ctrl', copsLocked);
+    document.querySelectorAll('#cop-vehicle-grid .cop-vehicle-card').forEach((card) => {
+      card.disabled = copsLocked;
+    });
+    document.getElementById('garage-mode-cards')?.classList.toggle('locked-ctrl', modeLocked);
+    document.querySelectorAll('#garage-mode-cards [data-mode]').forEach((btn) => {
+      btn.disabled = modeLocked;
+    });
+    document.getElementById('home-mode-pills')?.classList.toggle('locked-ctrl', modeLocked);
+    const garageCopRoleBtn = document.querySelector('#garage-role-cards [data-role="cop"]');
+    if (garageCopRoleBtn) {
+      garageCopRoleBtn.classList.toggle('locked-ctrl', copsLocked);
+      garageCopRoleBtn.disabled = copsLocked;
+    }
+    document.querySelector('#home-role-pills [data-role="cop"]')?.classList.toggle('locked-ctrl', copsLocked);
+
+    const anyGarageLocked = guestStatsLocked || carLocked || modeLocked || copsLocked;
+    document.getElementById('garage-guest-lock-note')?.classList.toggle('hidden', !anyGarageLocked);
+    const garageFooterHint = document.getElementById('garage-footer-hint');
+    if (garageFooterHint) {
+      garageFooterHint.textContent = anyGarageLocked
+        ? '🔒 Connected as Party Guest — locked vehicle options or stats are controlled by the Lobby Host.'
+        : 'Changes save automatically and sync to Party Guests when hosting.';
+    }
+
+    const setRange = (rngId, valId, val, text, disabled = false) => {
+      const rEl = document.getElementById(rngId);
+      const vEl = document.getElementById(valId);
+      if (rEl) {
+        if (document.activeElement !== rEl) {
+          rEl.value = String(val);
+        }
+        rEl.disabled = disabled;
+      }
+      if (vEl) vEl.textContent = text;
+    };
+
+    // 1. Racers Team Sliders
+    const racerTeamIds = {
+      speedMult: ['rng-speed-mult', 'val-speed-mult'],
+      driftMult: ['rng-drift-mult', 'val-drift-mult'],
+      massMult: ['rng-mass-mult', 'val-mass-mult'],
+      scaleMult: ['rng-scale-mult', 'val-scale-mult'],
+      hpMult: ['rng-racer-hp-mult', 'val-racer-hp-mult'],
+    };
+    for (const key of RACER_TUNING_KEYS) {
+      const [rngId, valId] = racerTeamIds[key];
+      const effTeam = resolveEffectiveVehicleTuning({ ...s, isParty: Boolean(this.net.roomCode), vehicleTuning: { ...vt, racers: { team: vt.racers.team, perVehicle: {} } } }, 'runner', 'sedan');
+      const v = effTeam[key];
+      setRange(rngId, valId, v, this._formatTuningValue(key, v, lockSuffix), guestStatsLocked);
+    }
+
+    const racerPresetMatch = {
+      balanced: [1.0, 1.0, 1.0, 1.0, 1.0],
+      drift: [1.15, 1.45, 0.85, 0.95, 0.95],
+      speed: [1.5, 1.15, 0.9, 0.95, 0.9],
+      tank: [0.95, 0.85, 1.7, 1.35, 1.6],
+    };
+    const rTeam = vt.racers.team;
+    document.querySelectorAll('#garage-preset-btns .preset-pill').forEach((pill) => {
+      const t = racerPresetMatch[pill.dataset.gpreset];
+      const match = Boolean(
+        t &&
+          Math.abs(rTeam.speedMult - t[0]) < 0.03 &&
+          Math.abs(rTeam.driftMult - t[1]) < 0.03 &&
+          Math.abs(rTeam.massMult - t[2]) < 0.03 &&
+          Math.abs(rTeam.scaleMult - t[3]) < 0.03 &&
+          Math.abs(rTeam.hpMult - t[4]) < 0.03
+      );
+      pill.classList.toggle('active', match);
+      pill.disabled = guestStatsLocked;
     });
 
-    document.getElementById('touch-style-btns').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-touch]');
-      if (!btn) return;
-      this.settings.touchStyle = btn.dataset.touch;
-      this._clearTouchState();
-      saveSettings(this.settings);
-      this._refreshAllUiFromSettings();
-    });
+    const resetGarageBtn = document.getElementById('btn-reset-garage');
+    if (resetGarageBtn) resetGarageBtn.disabled = guestStatsLocked;
+
+    // 2. Racers Per-Vehicle Selector & Override Sliders
+    const racerSel = document.getElementById('sel-racer-override');
+    const selectedRacerId = VEHICLES.some((v) => v.id === this.editingOverrideVehicle?.racers)
+      ? this.editingOverrideVehicle.racers
+      : (s.vehicleId || 'sedan');
+    if (racerSel) {
+      racerSel.innerHTML = '';
+      for (const veh of VEHICLES) {
+        const opt = document.createElement('option');
+        opt.value = veh.id;
+        const hasOv = Object.hasOwn(vt.racers.perVehicle || {}, veh.id);
+        opt.textContent = hasOv ? `★ ${veh.name} (Custom Override)` : veh.name;
+        if (veh.id === selectedRacerId) opt.selected = true;
+        racerSel.appendChild(opt);
+      }
+      racerSel.value = selectedRacerId;
+    }
+
+    const racerOv = vt.racers.perVehicle?.[selectedRacerId] || null;
+    const racerHasOv = Boolean(racerOv && Object.keys(racerOv).length > 0);
+    const racerStatus = document.getElementById('racer-override-status');
+    if (racerStatus) racerStatus.textContent = racerHasOv ? '★ Custom Override' : 'Inheriting Team';
+
+    const racerOvIds = {
+      speedMult: ['rng-racer-ov-speed', 'val-racer-ov-speed'],
+      driftMult: ['rng-racer-ov-drift', 'val-racer-ov-drift'],
+      massMult: ['rng-racer-ov-mass', 'val-racer-ov-mass'],
+      scaleMult: ['rng-racer-ov-scale', 'val-racer-ov-scale'],
+      hpMult: ['rng-racer-ov-hp', 'val-racer-ov-hp'],
+    };
+    for (const key of RACER_TUNING_KEYS) {
+      const [rngId, valId] = racerOvIds[key];
+      const hasFieldOv = Boolean(racerOv && Object.hasOwn(racerOv, key));
+      const v = hasFieldOv ? racerOv[key] : rTeam[key];
+      const suffix = hasFieldOv ? ` ★${lockSuffix}` : lockSuffix;
+      setRange(rngId, valId, v, this._formatTuningValue(key, v, suffix), guestStatsLocked);
+    }
+
+    const resetRacerOvBtn = document.getElementById('btn-reset-racer-override');
+    if (resetRacerOvBtn) resetRacerOvBtn.disabled = guestStatsLocked || !racerHasOv;
+
+    // 3. Cop Cars Team Sliders
+    const cTeam = vt.cops.team;
+    const copTeamIds = {
+      speedMult: ['rng-cop-speed-mult', 'val-cop-speed-mult'],
+      driftMult: ['rng-cop-drift-mult', 'val-cop-drift-mult'],
+      massMult: ['rng-cop-mass-mult', 'val-cop-mass-mult'],
+      scaleMult: ['rng-cop-scale-mult', 'val-cop-scale-mult'],
+      hpMult: ['rng-cop-hp-mult', 'val-cop-hp-mult'],
+      missileReloadSec: ['rng-cop-missile-reload', 'val-cop-missile-reload'],
+      missileSpeedMult: ['rng-cop-missile-speed', 'val-cop-missile-speed'],
+      missileHomingMult: ['rng-cop-missile-homing', 'val-cop-missile-homing'],
+    };
+    for (const key of COP_TUNING_KEYS) {
+      const [rngId, valId] = copTeamIds[key];
+      const v = cTeam[key];
+      const extra = key === 'missileReloadSec' && s.instantCopMissileReload ? ' (⚡ 0s Instant ON)' : '';
+      setRange(rngId, valId, v, this._formatTuningValue(key, v, `${extra}${lockSuffix}`), guestStatsLocked);
+    }
+
+    const resetCopTeamBtn = document.getElementById('btn-reset-cop-team');
+    if (resetCopTeamBtn) resetCopTeamBtn.disabled = guestStatsLocked;
+
+    // 4. Cop Cars Per-Vehicle Selector & Override Sliders
+    const copSel = document.getElementById('sel-cop-override');
+    const selectedCopId = COP_VEHICLES.some((c) => c.id === this.editingOverrideVehicle?.cops)
+      ? this.editingOverrideVehicle.cops
+      : (s.copVehicleId || 'cop_heli');
+    if (copSel) {
+      copSel.innerHTML = '';
+      for (const cv of COP_VEHICLES) {
+        const opt = document.createElement('option');
+        opt.value = cv.id;
+        const hasOv = Object.hasOwn(vt.cops.perVehicle || {}, cv.id);
+        opt.textContent = hasOv ? `★ ${cv.icon} ${cv.name} (Custom Override)` : `${cv.icon} ${cv.name}`;
+        if (cv.id === selectedCopId) opt.selected = true;
+        copSel.appendChild(opt);
+      }
+      copSel.value = selectedCopId;
+    }
+
+    const copDef = COP_VEHICLES.find((c) => c.id === selectedCopId) || COP_VEHICLES[2];
+    const copMissileUnit = Boolean(copDef?.hasMissile);
+    document.getElementById('cop-ov-missile-note')?.classList.toggle('hidden', copMissileUnit);
+
+    const copOv = vt.cops.perVehicle?.[selectedCopId] || null;
+    const copHasOv = Boolean(copOv && Object.keys(copOv).length > 0);
+    const copStatus = document.getElementById('cop-override-status');
+    if (copStatus) copStatus.textContent = copHasOv ? '★ Custom Override' : 'Inheriting Cop Team';
+
+    const copOvIds = {
+      speedMult: ['rng-cop-ov-speed', 'val-cop-ov-speed'],
+      driftMult: ['rng-cop-ov-drift', 'val-cop-ov-drift'],
+      massMult: ['rng-cop-ov-mass', 'val-cop-ov-mass'],
+      scaleMult: ['rng-cop-ov-scale', 'val-cop-ov-scale'],
+      hpMult: ['rng-cop-ov-hp', 'val-cop-ov-hp'],
+      missileReloadSec: ['rng-cop-ov-missile-reload', 'val-cop-ov-missile-reload'],
+      missileSpeedMult: ['rng-cop-ov-missile-speed', 'val-cop-ov-missile-speed'],
+      missileHomingMult: ['rng-cop-ov-missile-homing', 'val-cop-ov-missile-homing'],
+    };
+    const missileKeys = new Set(['missileReloadSec', 'missileSpeedMult', 'missileHomingMult']);
+    for (const key of COP_TUNING_KEYS) {
+      const [rngId, valId] = copOvIds[key];
+      const hasFieldOv = Boolean(copOv && Object.hasOwn(copOv, key));
+      const v = hasFieldOv ? copOv[key] : cTeam[key];
+      const instantHint = key === 'missileReloadSec' && s.instantCopMissileReload && copMissileUnit ? ' (⚡ 0s Instant ON)' : '';
+      const suffix = `${hasFieldOv ? ' ★' : ''}${instantHint}${lockSuffix}`;
+      const disabled = guestStatsLocked || (missileKeys.has(key) && !copMissileUnit);
+      setRange(rngId, valId, v, this._formatTuningValue(key, v, suffix), disabled);
+    }
+
+    const resetCopOvBtn = document.getElementById('btn-reset-cop-override');
+    if (resetCopOvBtn) resetCopOvBtn.disabled = guestStatsLocked || !copHasOv;
+  }
+
+  _renderAbilityTuning() {
+    const grid = document.getElementById('ability-tuning-grid');
+    if (!grid) return;
+
+    const AB_META_FALLBACK = {
+      cop_missile: { icon: '🚀', color: '#ef4444', note: 'Stacks with Cop Cars tab · Unlimited active flight' },
+    };
+
+    if (grid.querySelectorAll('[data-ab-tune-card]').length !== ABILITY_TUNING_IDS.length) {
+      grid.innerHTML = '';
+      for (const abId of ABILITY_TUNING_IDS) {
+        const def = ABILITY_TUNING_DEFS[abId];
+        if (!def) continue;
+        const abMeta = ABILITIES.find((a) => a.id === abId) || AB_META_FALLBACK[abId] || { icon: '⚡', color: '#facc15' };
+        const card = document.createElement('div');
+        card.className = 'ability-tune-card';
+        card.dataset.abTuneCard = abId;
+        card.style.setProperty('--ab-accent', abMeta.color || '#facc15');
+
+        const fieldsHtml = Object.entries(def.fields)
+          .map(([fieldKey, fDef]) => {
+            const valText = fDef.unit === 's' ? `${fDef.default.toFixed(1)}s` : `${Math.round(fDef.default * 100)}%`;
+            return `
+              <div class="slider-row">
+                <label for="rng-ab-${abId}-${fieldKey}">
+                  ${this._escapeHtml(fDef.label)}
+                  <span data-ab-tune-val="${abId}:${fieldKey}">${valText}</span>
+                </label>
+                <input
+                  id="rng-ab-${abId}-${fieldKey}"
+                  type="range"
+                  class="ab-tune-slider"
+                  data-ab-tune-slider="${abId}:${fieldKey}"
+                  min="${fDef.min}"
+                  max="${fDef.max}"
+                  step="${fDef.step}"
+                  value="${fDef.default}"
+                />
+              </div>
+            `;
+          })
+          .join('');
+
+        card.innerHTML = `
+          <div class="ability-tune-head">
+            <span class="ability-tune-title">
+              <span aria-hidden="true">${abMeta.icon || '⚡'}</span>
+              <span>${this._escapeHtml(def.label)}</span>
+            </span>
+            <div class="ability-tune-actions">
+              ${abId === 'cop_missile' ? '<span class="ab-unlimited-pill">♾️ No Cap</span>' : ''}
+              <span class="settings-shortcut-hint hidden" data-ab-tune-badge="${abId}">Custom</span>
+              <button type="button" class="tiny-pill" data-ab-tune-reset="${abId}">↺ Reset</button>
+            </div>
+          </div>
+          ${abMeta.note ? `<p class="card-helper">${this._escapeHtml(abMeta.note)}</p>` : ''}
+          <div class="ability-tune-sliders">${fieldsHtml}</div>
+        `;
+
+        card.querySelectorAll('[data-ab-tune-slider]').forEach((sliderEl) => {
+          sliderEl.addEventListener('input', () => {
+            if (this._isGuestWorldLocked()) {
+              this._updateAbilityTuningUi();
+              this._showChaosToast('🔒 Ability tuning is controlled by the Lobby Host!');
+              return;
+            }
+            const [, fieldKey] = sliderEl.dataset.abTuneSlider.split(':');
+            const fDef = def.fields[fieldKey];
+            if (!fDef) return;
+            const decimals = fDef.unit === 's' ? 1 : 2;
+            const v = Number(clampNum(sliderEl.value, fDef.min, fDef.max, fDef.default).toFixed(decimals));
+            const curAt = sanitizeAbilityTuning(this.settings.abilityTuning);
+            this.settings.abilityTuning = sanitizeAbilityTuning({
+              ...curAt,
+              [abId]: { ...curAt[abId], [fieldKey]: v },
+            });
+            saveSettings(this.settings);
+            this.abilities.updateSettings(this.settings);
+            this.sim.updateSettings(this.settings);
+            this._updateAbilityTuningUi({ skipKey: sliderEl.dataset.abTuneSlider });
+            if (abId === 'cop_missile') {
+              this._syncCopWeaponUiReadouts();
+              this._renderCopVehicleGrid();
+            }
+            if (this.net.roomCode && this.net.isHost) {
+              this._broadcastHostSettings();
+              this._syncHostRuleChipsUi();
+            }
+          });
+        });
+
+        card.querySelector('[data-ab-tune-reset]')?.addEventListener('click', () => {
+          if (this._isGuestWorldLocked()) {
+            this._showChaosToast('🔒 Ability tuning is controlled by the Lobby Host!');
+            return;
+          }
+          const curAt = sanitizeAbilityTuning(this.settings.abilityTuning);
+          this.settings.abilityTuning = sanitizeAbilityTuning({
+            ...curAt,
+            [abId]: null,
+          });
+          this._commitSettingsChange();
+          this._showChaosToast(`↺ ${def.label} reset to default!`);
+        });
+
+        grid.appendChild(card);
+      }
+    }
+
+    this._updateAbilityTuningUi();
+  }
+
+  _updateAbilityTuningUi(opts = {}) {
+    const grid = document.getElementById('ability-tuning-grid');
+    if (!grid) return;
+    const at = sanitizeAbilityTuning(this.settings.abilityTuning);
+    const isGuestLocked = this._isGuestWorldLocked();
+    const lockSuffix = isGuestLocked ? ' 🔒' : '';
+
+    const globalResetBtn = document.getElementById('btn-reset-ability-tuning');
+    if (globalResetBtn) globalResetBtn.disabled = isGuestLocked;
+
+    for (const abId of ABILITY_TUNING_IDS) {
+      const def = ABILITY_TUNING_DEFS[abId];
+      const cur = at[abId] || {};
+      const card = grid.querySelector(`[data-ab-tune-card="${abId}"]`);
+      if (!card || !def) continue;
+
+      let isCustom = false;
+      for (const [fieldKey, fDef] of Object.entries(def.fields)) {
+        const val = Number.isFinite(cur[fieldKey]) ? cur[fieldKey] : fDef.default;
+        if (Math.abs(val - fDef.default) > 1e-4) isCustom = true;
+        const pairKey = `${abId}:${fieldKey}`;
+        const sliderEl = card.querySelector(`[data-ab-tune-slider="${pairKey}"]`);
+        if (sliderEl) {
+          sliderEl.disabled = isGuestLocked;
+          if (opts.skipKey !== pairKey) {
+            sliderEl.value = String(val);
+          }
+        }
+        const valEl = card.querySelector(`[data-ab-tune-val="${pairKey}"]`);
+        if (valEl) {
+          const baseText = fDef.unit === 's' ? `${val.toFixed(1)}s` : `${Math.round(val * 100)}%`;
+          valEl.textContent = `${baseText}${lockSuffix}`;
+        }
+      }
+
+      card.classList.toggle('is-custom', isCustom);
+      card.classList.toggle('is-disabled', isGuestLocked);
+      card.querySelector(`[data-ab-tune-badge="${abId}"]`)?.classList.toggle('hidden', !isCustom);
+      const resetBtn = card.querySelector(`[data-ab-tune-reset="${abId}"]`);
+      if (resetBtn) resetBtn.disabled = isGuestLocked || !isCustom;
+    }
   }
 
   _renderCopVehicleGrid() {
@@ -2571,35 +3357,45 @@ class SmashyKartApp {
       this.net.roomCode && !this.net.isHost && this.settings.lobbyRules?.allowPlayerCops === false
     );
     grid.classList.toggle('locked-ctrl', guestCopsBlocked);
+    const copPerMap = this.settings.vehicleTuning?.cops?.perVehicle || {};
 
     for (const cv of COP_VEHICLES) {
+      const eff = resolveEffectiveVehicleTuning(this.settings, 'cop', cv.id);
+      const effSpeed = Math.round(cv.speed * eff.speedMult);
+      const effHandling = cv.handling * eff.driftMult;
+      const effHp = Math.round(cv.maxHp * eff.hpMult);
+      const hasOverride = Object.hasOwn(copPerMap, cv.id);
+
       const isSelected = this.settings.playerRole === 'cop' && this.settings.copVehicleId === cv.id;
-      const spdPct = Math.round(Math.min(100, (cv.speed / 60) * 100));
-      const hdlPct = Math.round(Math.min(100, (cv.handling / 4.6) * 100));
-      const hpPct = Math.round(Math.min(100, (cv.maxHp / 225) * 100));
+      const spdPct = Math.round(Math.min(100, (effSpeed / 90) * 100));
+      const hdlPct = Math.round(Math.min(100, (effHandling / 6.5) * 100));
+      const hpPct = Math.round(Math.min(100, (effHp / 360) * 100));
 
       const perks = [];
       if (cv.flying) {
         perks.push('<span class="cop-card-perk sky">🚁 Flies Over Buildings</span>');
       }
       if (cv.hasMissile) {
-        perks.push(
-          this.settings.instantCopMissileReload
-            ? '<span class="cop-card-perk missile instant-on">⚡ Instant Rapid-Fire Missiles</span>'
-            : '<span class="cop-card-perk missile">🎯 2s Soft-Homing Missiles</span>'
-        );
+        const effAb = resolveEffectiveAbilityTuning(this.settings, 'cop_missile', cv.id);
+        const effReload = Number(effAb.reloadSec ?? eff.missileReloadSec ?? 2.0);
+        if (effReload <= 0.05) {
+          perks.push('<span class="cop-card-perk missile instant-on">⚡ Instant Unlimited Missiles</span>');
+        } else {
+          perks.push(`<span class="cop-card-perk missile">🎯 ${effReload.toFixed(1)}s Soft-Homing Missiles</span>`);
+        }
       } else {
         perks.push('<span class="cop-card-perk surge">🚨 2s Siren Surge + ? Items</span>');
       }
 
       const card = document.createElement('button');
       card.type = 'button';
-      card.className = `cop-vehicle-card${isSelected ? ' selected' : ''}`;
+      card.className = `cop-vehicle-card${isSelected ? ' selected' : ''}${hasOverride ? ' has-override' : ''}`;
       card.dataset.copCard = cv.id;
+      card.disabled = guestCopsBlocked;
       card.innerHTML = `
         <div class="cop-card-top">
-          <span class="cop-card-title"><span>${cv.icon}</span><span>${this._escapeHtml(cv.name)}</span></span>
-          <span class="veh-stats">SPD ${cv.speed} · HP ${cv.maxHp}</span>
+          <span class="cop-card-title"><span>${cv.icon}</span><span>${this._escapeHtml(cv.name)}</span>${hasOverride ? '<span class="veh-override-badge">Override</span>' : ''}</span>
+          <span class="veh-stats">SPD ${effSpeed} · HP ${effHp}</span>
         </div>
         <div class="cop-card-perks">${perks.join('')}</div>
         <div class="cop-card-desc">${this._escapeHtml(cv.desc || '')}</div>
@@ -2616,6 +3412,7 @@ class SmashyKartApp {
         }
         this.settings.playerRole = 'cop';
         this.settings.copVehicleId = cv.id;
+        this.editingOverrideVehicle.cops = cv.id;
         saveSettings(this.settings);
         this._refreshAllUiFromSettings();
         if (this.mode === 'attract') this._respawnAttractHero();
@@ -2629,19 +3426,36 @@ class SmashyKartApp {
 
   _renderVehicleGrid() {
     const grid = document.getElementById('vehicle-grid');
+    if (!grid) return;
     grid.innerHTML = '';
+    const carLocked = Boolean(
+      this.net.roomCode && !this.net.isHost && this.settings.lobbyRules?.allowCarChoice === false
+    );
+    grid.classList.toggle('locked-ctrl', carLocked);
+    const racerPerMap = this.settings.vehicleTuning?.racers?.perVehicle || {};
+
     for (const veh of VEHICLES) {
-      const spdPct = Math.round(Math.min(100, (veh.speed / 60) * 100));
-      const hdlPct = Math.round(Math.min(100, (veh.handling / 4.6) * 100));
-      const hpPct = Math.round(Math.min(100, (veh.maxHp / 190) * 100));
+      const eff = resolveEffectiveVehicleTuning(this.settings, 'runner', veh.id);
+      const effSpeed = Math.round(veh.speed * eff.speedMult);
+      const effHandling = veh.handling * eff.driftMult;
+      const effHp = Math.round(veh.maxHp * eff.hpMult);
+      const hasOverride = Object.hasOwn(racerPerMap, veh.id);
+
+      const spdPct = Math.round(Math.min(100, (effSpeed / 90) * 100));
+      const hdlPct = Math.round(Math.min(100, (effHandling / 6.5) * 100));
+      const hpPct = Math.round(Math.min(100, (effHp / 300) * 100));
       const isSelected = this.settings.playerRole !== 'cop' && veh.id === this.settings.vehicleId;
       const card = document.createElement('button');
       card.type = 'button';
-      card.className = `vehicle-card${isSelected ? ' selected' : ''}`;
+      card.className = `vehicle-card${isSelected ? ' selected' : ''}${hasOverride ? ' has-override' : ''}`;
+      card.disabled = carLocked;
       card.innerHTML = `
         <div class="veh-swatch" style="background: linear-gradient(90deg, ${veh.color} 72%, ${veh.accent} 72%)"></div>
-        <div class="veh-name">${veh.name}</div>
-        <div class="veh-stats">SPD ${veh.speed} · HP ${veh.maxHp}</div>
+        <div class="veh-name-row">
+          <span class="veh-name">${this._escapeHtml(veh.name)}</span>
+          ${hasOverride ? '<span class="veh-override-badge">Override</span>' : ''}
+        </div>
+        <div class="veh-stats">SPD ${effSpeed} · HP ${effHp}</div>
         <div class="veh-bars">
           <div class="veh-bar-row"><span class="veh-bar-lbl">SPD</span><div class="veh-bar-track"><div class="veh-bar-fill" style="width:${spdPct}%"></div></div></div>
           <div class="veh-bar-row"><span class="veh-bar-lbl">HDL</span><div class="veh-bar-track"><div class="veh-bar-fill hdl" style="width:${hdlPct}%"></div></div></div>
@@ -2654,9 +3468,7 @@ class SmashyKartApp {
           return;
         }
         this.settings.playerRole = 'runner';
-        this.settings.vehicleId = veh.id;
-        this.settings.primaryColor = veh.color;
-        this.settings.accentColor = veh.accent;
+        this._selectRacerVehicle(veh);
         if (!this.net.roomCode || this.net.isHost) {
           this.settings.lobbyRules.universalVehicleId = veh.id;
         }
@@ -2665,10 +3477,32 @@ class SmashyKartApp {
         if (this.mode === 'attract') this._respawnAttractHero();
         if (this.net.roomCode) {
           this.net.updateProfile(this._buildLocalNetProfile());
-          if (this.net.isHost) this.net.updateRoomSettings(this.settings);
+          if (this.net.isHost) {
+            this._broadcastHostSettings();
+            this._syncHostRuleChipsUi();
+          }
         }
       });
       grid.appendChild(card);
+    }
+  }
+
+  _selectRacerVehicle(veh) {
+    const prevVeh = VEHICLES.find((v) => v.id === this.settings.vehicleId);
+    const keepCustomPaint =
+      this._hasCustomPaint === true ||
+      Boolean(
+        prevVeh &&
+        this.settings.primaryColor &&
+        this.settings.accentColor &&
+        (this.settings.primaryColor.toLowerCase() !== prevVeh.color.toLowerCase() ||
+          this.settings.accentColor.toLowerCase() !== prevVeh.accent.toLowerCase())
+      );
+    this.settings.vehicleId = veh.id;
+    this.editingOverrideVehicle.racers = veh.id;
+    if (!keepCustomPaint) {
+      this.settings.primaryColor = veh.color;
+      this.settings.accentColor = veh.accent;
     }
   }
 
@@ -2749,7 +3583,8 @@ class SmashyKartApp {
     this._updateAbilityOddsLabels();
     this._updateLoadoutSummaryLabel();
     if (this.net.roomCode && this.net.isHost) {
-      this.net.updateRoomSettings(this.settings);
+      this._broadcastHostSettings();
+      this._syncHostRuleChipsUi();
     }
     if (toastMsg) this._showChaosToast(toastMsg);
   }
@@ -2845,7 +3680,8 @@ class SmashyKartApp {
             this.abilities.updateSettings(this.settings);
             this._updateAbilityOddsLabels();
             if (this.net.roomCode && this.net.isHost) {
-              this.net.updateRoomSettings(this.settings);
+              this._broadcastHostSettings();
+              this._syncHostRuleChipsUi();
             }
           });
         }
@@ -2866,7 +3702,10 @@ class SmashyKartApp {
           this.abilities.updateSettings(this.settings);
           this._updateAbilityOddsLabels();
           this._updateLoadoutSummaryLabel();
-          if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+          if (this.net.roomCode && this.net.isHost) {
+            this._broadcastHostSettings();
+            this._syncHostRuleChipsUi();
+          }
         });
 
         sliderEl?.addEventListener('input', () => {
@@ -2884,7 +3723,10 @@ class SmashyKartApp {
           saveSettings(this.settings);
           this.abilities.updateSettings(this.settings);
           this._updateAbilityOddsLabels({ skipSliderId: ab.id });
-          if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+          if (this.net.roomCode && this.net.isHost) {
+            this._broadcastHostSettings();
+            this._syncHostRuleChipsUi();
+          }
         });
 
         numEl?.addEventListener('input', () => {
@@ -2904,7 +3746,10 @@ class SmashyKartApp {
           saveSettings(this.settings);
           this.abilities.updateSettings(this.settings);
           this._updateAbilityOddsLabels({ skipNumberId: ab.id, skipSliderId: ab.id });
-          if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+          if (this.net.roomCode && this.net.isHost) {
+            this._broadcastHostSettings();
+            this._syncHostRuleChipsUi();
+          }
         });
 
         const commitNumberInput = () => {
@@ -2924,7 +3769,10 @@ class SmashyKartApp {
           saveSettings(this.settings);
           this.abilities.updateSettings(this.settings);
           this._updateAbilityOddsLabels({ skipNumberId: ab.id });
-          if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+          if (this.net.roomCode && this.net.isHost) {
+            this._broadcastHostSettings();
+            this._syncHostRuleChipsUi();
+          }
         };
 
         numEl?.addEventListener('change', commitNumberInput);
@@ -2951,7 +3799,10 @@ class SmashyKartApp {
             saveSettings(this.settings);
             this.abilities.updateSettings(this.settings);
             this._updateAbilityOddsLabels();
-            if (this.net.roomCode && this.net.isHost) this.net.updateRoomSettings(this.settings);
+            if (this.net.roomCode && this.net.isHost) {
+              this._broadcastHostSettings();
+              this._syncHostRuleChipsUi();
+            }
           });
         });
 
@@ -3255,6 +4106,90 @@ class SmashyKartApp {
     }
   }
 
+  _getCopMissileDisplayInfo(s = this.settings) {
+    const nonInstant = { ...s, instantCopMissileReload: false };
+    const heliReload = Number(resolveEffectiveAbilityTuning(nonInstant, 'cop_missile', 'cop_heli').reloadSec ?? 2.0);
+    const tankReload = Number(resolveEffectiveAbilityTuning(nonInstant, 'cop_missile', 'cop_tank').reloadSec ?? 2.0);
+    const activeId = s.copVehicleId === 'cop_tank' ? 'cop_tank' : 'cop_heli';
+    const activeReload = activeId === 'cop_tank' ? tankReload : heliReload;
+    const cooldownLabel =
+      Math.abs(heliReload - tankReload) > 0.05
+        ? `${heliReload.toFixed(1)}s / ${tankReload.toFixed(1)}s`
+        : `${activeReload.toFixed(1)}s`;
+    const copVeh = COP_VEHICLES.find((c) => c.id === s.copVehicleId) || COP_VEHICLES[2] || COP_VEHICLES[0];
+    const homeReloadSec = Number(resolveEffectiveAbilityTuning(s, 'cop_missile', copVeh.id).reloadSec ?? 2.0);
+    return { heliReload, tankReload, activeReload, cooldownLabel, copVeh, homeReloadSec };
+  }
+
+  _syncCopWeaponUiReadouts(s = this.settings) {
+    const isCopRole = s.playerRole === 'cop';
+    const instantReloadOn = Boolean(s.instantCopMissileReload);
+    const guestWorldLocked = this._isGuestWorldLocked();
+    const worldLockSuffix = guestWorldLocked ? ' 🔒' : '';
+    const { heliReload, tankReload, cooldownLabel, copVeh, homeReloadSec } = this._getCopMissileDisplayInfo(s);
+    const allZeroViaTuning = !instantReloadOn && heliReload <= 0.05 && tankReload <= 0.05;
+
+    const copReloadLbl = homeReloadSec <= 0.05 ? '⚡ Instant Missiles' : `🎯 ${homeReloadSec.toFixed(1)}s Missiles`;
+    const homeCopPerk = document.getElementById('home-cop-perk-badge');
+    if (homeCopPerk) {
+      homeCopPerk.classList.toggle('hidden', !isCopRole);
+      if (isCopRole) {
+        homeCopPerk.textContent =
+          copVeh.id === 'cop_heli'
+            ? `🚁 Flies + ${copReloadLbl}`
+            : copVeh.id === 'cop_tank'
+              ? `🪖 Tank Armor + ${copReloadLbl}`
+              : copVeh.id === 'cop_swat'
+                ? '🛡️ SWAT Ram + 🚨 2s Surge'
+                : '🚔 V8 Pursuit + 🚨 2s Surge';
+      }
+    }
+
+    const soloSubEl = document.querySelector('#btn-play-solo .btn-sub-text');
+    if (soloSubEl) {
+      if (isCopRole) {
+        const weaponLbl = copVeh.hasMissile
+          ? (homeReloadSec <= 0.05 ? 'Instant Missiles' : `${homeReloadSec.toFixed(1)}s Missiles`)
+          : 'Siren Surge';
+        soloSubEl.textContent = `${copVeh.icon} ${s.civilianOnlyAi ? 'Civilian Patrol' : 'Hunt Outlaws'} · ${weaponLbl}`;
+      } else {
+        soloSubEl.textContent = s.civilianOnlyAi
+          ? 'Civilian-Only Traffic & ? Box Run'
+          : s.aiCopsEnabled === false
+            ? 'Free-Roam Stunt & ? Box Run'
+            : 'Instant 5-Star Police Chase';
+      }
+    }
+
+    const lblInstantReload = document.getElementById('lbl-instant-cop-reload');
+    if (lblInstantReload) {
+      lblInstantReload.textContent = instantReloadOn
+        ? `ON — 0s Instant Rapid-Fire!${worldLockSuffix}`
+        : allZeroViaTuning
+          ? `OFF — 0.0s (Rapid-Fire via Tuning)${worldLockSuffix}`
+          : `OFF — ${cooldownLabel} Missile Cooldown${worldLockSuffix}`;
+    }
+
+    const lblGarageInstant = document.getElementById('lbl-garage-instant-reload');
+    if (lblGarageInstant) {
+      lblGarageInstant.textContent = instantReloadOn
+        ? `ON — 0s Instant Rapid-Fire!${worldLockSuffix}`
+        : allZeroViaTuning
+          ? `OFF — 0.0s Rapid-Fire via Tuning (Turn ON for 0s override)${worldLockSuffix}`
+          : `OFF — ${cooldownLabel} Missile Cooldown (Turn ON to shoot as fast as you tap!)${worldLockSuffix}`;
+    }
+
+    const fleetHintPill = document.getElementById('fleet-missile-hint-pill');
+    if (fleetHintPill) {
+      fleetHintPill.textContent = instantReloadOn
+        ? '⚡ INSTANT Reload ON — Shoot as fast as you tap!'
+        : allZeroViaTuning
+          ? '🎯 0.0s Rapid-Fire Missiles on Heli & Tank'
+          : `🎯 ${cooldownLabel} Soft-Tracking Missiles on Heli & Tank`;
+      fleetHintPill.classList.toggle('instant-on', instantReloadOn);
+    }
+  }
+
   _refreshAllUiFromSettings() {
     const s = this.settings;
     const person = this._getSelectedPerson();
@@ -3285,36 +4220,9 @@ class SmashyKartApp {
 
     const instantReloadOn = Boolean(s.instantCopMissileReload);
     document.getElementById('home-mode-pills')?.classList.toggle('hidden', isCopRole);
-    const homeCopPerk = document.getElementById('home-cop-perk-badge');
-    if (homeCopPerk) {
-      homeCopPerk.classList.toggle('hidden', !isCopRole);
-      if (isCopRole) {
-        homeCopPerk.textContent =
-          copVeh.id === 'cop_heli'
-            ? instantReloadOn
-              ? '🚁 Flies + ⚡ Instant Missiles'
-              : '🚁 Flies + 🎯 2s Missiles'
-            : copVeh.id === 'cop_tank'
-              ? instantReloadOn
-                ? '🪖 Tank Armor + ⚡ Instant Missiles'
-                : '🪖 Tank Armor + 🎯 2s Missiles'
-              : copVeh.id === 'cop_swat'
-                ? '🛡️ SWAT Ram + 🚨 2s Surge'
-                : '🚔 V8 Pursuit + 🚨 2s Surge';
-      }
-    }
-
     document.getElementById('lobby-mode-pills')?.classList.toggle('hidden', isCopRole);
     document.getElementById('lobby-cop-pills')?.classList.toggle('hidden', !isCopRole);
-
-    const soloSubEl = document.querySelector('#btn-play-solo .btn-sub-text');
-    if (soloSubEl) {
-      soloSubEl.textContent = isCopRole
-        ? `${copVeh.icon} Hunt Outlaws · ${copVeh.hasMissile ? (instantReloadOn ? 'Instant Missiles' : '2s Missiles') : 'Siren Purge'}`
-        : s.aiCopsEnabled === false
-          ? 'Free-Roam Stunt & ? Box Run'
-          : 'Instant 5-Star Police Chase';
-    }
+    this._syncCopWeaponUiReadouts(s);
 
     const cycleBiomeBtn = document.getElementById('btn-cycle-biome');
     if (cycleBiomeBtn) cycleBiomeBtn.textContent = BIOME_SHORT_LABELS[s.biome] || '🏙️ City';
@@ -3329,13 +4237,6 @@ class SmashyKartApp {
     const accInp = document.getElementById('inp-accent-color');
     if (accInp) accInp.value = s.accentColor;
 
-    const guestStatsLocked = Boolean(this.net.roomCode && !this.net.isHost && s.lobbyRules?.lockStats !== false);
-    const dispSpeed = guestStatsLocked ? s.lobbyRules?.universalSpeedMult ?? 1.0 : s.speedMult;
-    const dispDrift = guestStatsLocked ? s.lobbyRules?.universalDriftMult ?? 1.0 : s.driftMult;
-    const dispMass = guestStatsLocked ? s.lobbyRules?.universalMassMult ?? 1.0 : s.massMult;
-    const dispScale = guestStatsLocked ? s.lobbyRules?.universalScaleMult ?? 1.0 : s.scaleMult;
-    const lockSuffix = guestStatsLocked ? ' 🔒' : '';
-
     const setRangeAndVal = (rngId, valId, val, text, disabled = false) => {
       const rEl = document.getElementById(rngId);
       const vEl = document.getElementById(valId);
@@ -3346,15 +4247,18 @@ class SmashyKartApp {
       if (vEl) vEl.textContent = text;
     };
 
-    setRangeAndVal('rng-speed-mult', 'val-speed-mult', dispSpeed, `${Math.round(dispSpeed * 100)}%${lockSuffix}`, guestStatsLocked);
-    setRangeAndVal('rng-drift-mult', 'val-drift-mult', dispDrift, `${Math.round(dispDrift * 100)}%${lockSuffix}`, guestStatsLocked);
-    setRangeAndVal('rng-mass-mult', 'val-mass-mult', dispMass, `${Math.round(dispMass * 100)}%${lockSuffix}`, guestStatsLocked);
-    setRangeAndVal('rng-scale-mult', 'val-scale-mult', dispScale, `${Math.round(dispScale * 100)}%${lockSuffix}`, guestStatsLocked);
-
-    const guestWorldLocked = Boolean(this.net.roomCode && !this.net.isHost);
+    const guestWorldLocked = this._isGuestWorldLocked();
     const worldLockSuffix = guestWorldLocked ? ' 🔒' : '';
     const aiCopsOn = s.aiCopsEnabled !== false;
+    const civilianOnlyOn = Boolean(s.civilianOnlyAi);
+    const effectiveAiCopsOn = aiCopsOn && !civilianOnlyOn;
     document.getElementById('world-guest-lock-note')?.classList.toggle('hidden', !guestWorldLocked);
+    const worldFooterHint = document.getElementById('world-footer-hint');
+    if (worldFooterHint) {
+      worldFooterHint.textContent = guestWorldLocked
+        ? '🔒 Connected as Party Guest — World & Ability settings are controlled by the Lobby Host.'
+        : 'Host settings sync live to all players in the Party Lobby.';
+    }
     document.getElementById('biome-btns')?.classList.toggle('locked-ctrl', guestWorldLocked);
 
     const chkAiCops = document.getElementById('chk-ai-cops');
@@ -3366,11 +4270,64 @@ class SmashyKartApp {
     aiCopsLabelWrap?.classList.toggle('is-off', !aiCopsOn);
     const aiCopsStateLbl = document.getElementById('lbl-ai-cops-state');
     if (aiCopsStateLbl) {
-      aiCopsStateLbl.textContent = aiCopsOn
-        ? `ON — 5-Star Police Pursuit${worldLockSuffix}`
-        : `OFF — No AI Cops${worldLockSuffix}`;
+      aiCopsStateLbl.textContent = !aiCopsOn
+        ? `OFF — No AI Cops${worldLockSuffix}`
+        : civilianOnlyOn
+          ? `PAUSED — Civilian-Only AI Mode active${worldLockSuffix}`
+          : `ON — 5-Star Police Pursuit${worldLockSuffix}`;
     }
-    document.getElementById('ai-cop-sliders-wrap')?.classList.toggle('is-off', !aiCopsOn);
+
+    const chkCivOnly = document.getElementById('chk-civilian-only-ai');
+    if (chkCivOnly) {
+      chkCivOnly.checked = civilianOnlyOn;
+      chkCivOnly.disabled = guestWorldLocked;
+      const civSwitch = chkCivOnly.closest('.instant-reload-switch');
+      civSwitch?.classList.toggle('is-on', civilianOnlyOn);
+      civSwitch?.classList.toggle('is-disabled', guestWorldLocked);
+    }
+    const lblCivOnly = document.getElementById('lbl-civilian-only-ai');
+    if (lblCivOnly) {
+      lblCivOnly.textContent = civilianOnlyOn
+        ? `ON — Traffic & human players only (no AI cops or outlaws)${worldLockSuffix}`
+        : `OFF — AI cops & outlaws enabled normally${worldLockSuffix}`;
+    }
+    document.getElementById('ai-cop-sliders-wrap')?.classList.toggle('is-off', !effectiveAiCopsOn);
+
+    const destructOn = Boolean(s.destructibleBuildingsEnabled);
+    const destructLvl = clampNum(
+      s.buildingDestructionLevel,
+      BUILDING_DESTRUCTION_BOUNDS.min,
+      BUILDING_DESTRUCTION_BOUNDS.max,
+      BUILDING_DESTRUCTION_BOUNDS.default
+    );
+    const chkDestruct = document.getElementById('chk-destructible-buildings');
+    if (chkDestruct) {
+      chkDestruct.checked = destructOn;
+      chkDestruct.disabled = guestWorldLocked;
+      const dSwitch = chkDestruct.closest('.instant-reload-switch');
+      dSwitch?.classList.toggle('is-on', destructOn);
+      dSwitch?.classList.toggle('is-disabled', guestWorldLocked);
+    }
+    const lblDestruct = document.getElementById('lbl-destructible-buildings');
+    if (lblDestruct) {
+      lblDestruct.textContent = destructOn
+        ? `ON — Buildings break into rubble until next round${worldLockSuffix}`
+        : `OFF — Buildings are solid until turned ON${worldLockSuffix}`;
+    }
+    document.getElementById('destructible-slider-wrap')?.classList.toggle('is-off', !destructOn);
+    const destructDesc = destructLvl <= 0.6 ? 'Light Damage' : destructLvl >= 2.0 ? 'Full Demolition' : 'Standard';
+    setRangeAndVal(
+      'rng-building-destruction',
+      'val-building-destruction',
+      destructLvl,
+      `${Math.round(destructLvl * 100)}% — ${destructDesc}${worldLockSuffix}`,
+      guestWorldLocked || !destructOn
+    );
+    document.querySelectorAll('#building-destruction-presets [data-destruct-preset]').forEach((chip) => {
+      const target = Number(chip.dataset.destructPreset);
+      chip.disabled = guestWorldLocked;
+      chip.classList.toggle('active', destructOn && Math.abs(destructLvl - target) < 0.08);
+    });
 
     const chkInstantReload = document.getElementById('chk-instant-cop-reload');
     if (chkInstantReload) {
@@ -3380,13 +4337,6 @@ class SmashyKartApp {
     const instantReloadWrap = chkInstantReload?.closest('.instant-reload-switch');
     instantReloadWrap?.classList.toggle('is-on', instantReloadOn);
     instantReloadWrap?.classList.toggle('is-disabled', guestWorldLocked);
-    const lblInstantReload = document.getElementById('lbl-instant-cop-reload');
-    if (lblInstantReload) {
-      lblInstantReload.textContent = instantReloadOn
-        ? `ON — 0s Instant Rapid-Fire!${worldLockSuffix}`
-        : `OFF — 2.0s Missile Cooldown${worldLockSuffix}`;
-    }
-
     const chkGarageInstant = document.getElementById('chk-garage-instant-reload');
     if (chkGarageInstant) {
       chkGarageInstant.checked = instantReloadOn;
@@ -3395,45 +4345,35 @@ class SmashyKartApp {
       gWrap?.classList.toggle('is-on', instantReloadOn);
       gWrap?.classList.toggle('is-disabled', guestWorldLocked);
     }
-    const lblGarageInstant = document.getElementById('lbl-garage-instant-reload');
-    if (lblGarageInstant) {
-      lblGarageInstant.textContent = instantReloadOn
-        ? `ON — 0s Instant Rapid-Fire!${worldLockSuffix}`
-        : `OFF — 2.0s Missile Cooldown (Turn ON to shoot as fast as you tap!)${worldLockSuffix}`;
-    }
 
     const permInstantReload = document.getElementById('perm-instant-cop-reload');
     if (permInstantReload) {
       permInstantReload.checked = instantReloadOn;
       permInstantReload.closest('.instant-reload-switch')?.classList.toggle('is-on', instantReloadOn);
     }
+    this._syncCopWeaponUiReadouts(s);
 
-    const fleetHintPill = document.getElementById('fleet-missile-hint-pill');
-    if (fleetHintPill) {
-      fleetHintPill.textContent = instantReloadOn
-        ? '⚡ INSTANT Reload ON — Shoot as fast as you tap!'
-        : '🎯 2.0s Soft-Tracking Missiles on Heli & Tank';
-      fleetHintPill.classList.toggle('instant-on', instantReloadOn);
-    }
-
-    document.querySelectorAll('#biome-btns .seg-btn').forEach((b) =>
-      b.classList.toggle('active', b.dataset.biome === s.biome)
-    );
+    document.querySelectorAll('#biome-btns .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.biome === s.biome);
+      b.disabled = guestWorldLocked;
+    });
     const boxDens = clampNum(s.itemBoxDensity, 0.1, 5.0, 1.2);
     const sugarRate = clampNum(s.sugarBoxRate, 0, 5.0, 1.0);
     setRangeAndVal(
       'rng-cop-intensity',
       'val-cop-intensity',
       s.copIntensity,
-      aiCopsOn ? `${Math.round(s.copIntensity * 100)}%${worldLockSuffix}` : `OFF — No AI Cops${worldLockSuffix}`,
-      guestWorldLocked || !aiCopsOn
+      effectiveAiCopsOn
+        ? `${Math.round(s.copIntensity * 100)}%${worldLockSuffix}`
+        : `${civilianOnlyOn ? 'Civilian-Only' : 'OFF — No AI Cops'}${worldLockSuffix}`,
+      guestWorldLocked || !effectiveAiCopsOn
     );
     setRangeAndVal(
       'rng-start-stars',
       'val-start-stars',
       s.startStars,
-      aiCopsOn ? `${s.startStars} ★${worldLockSuffix}` : `OFF${worldLockSuffix}`,
-      guestWorldLocked || !aiCopsOn
+      effectiveAiCopsOn ? `${s.startStars} ★${worldLockSuffix}` : `OFF${worldLockSuffix}`,
+      guestWorldLocked || !effectiveAiCopsOn
     );
     setRangeAndVal(
       'rng-box-density',
@@ -3457,10 +4397,10 @@ class SmashyKartApp {
       guestWorldLocked
     );
 
-    document.querySelectorAll('#camera-mode-btns [data-cam], #settings-cam-btns [data-cam]').forEach((b) =>
+    document.querySelectorAll('#settings-cam-btns [data-cam]').forEach((b) =>
       b.classList.toggle('active', b.dataset.cam === s.cameraMode)
     );
-    document.querySelectorAll('#touch-style-btns [data-touch], #settings-touch-btns [data-touch]').forEach((b) =>
+    document.querySelectorAll('#settings-touch-btns [data-touch]').forEach((b) =>
       b.classList.toggle('active', b.dataset.touch === s.touchStyle)
     );
     document.querySelectorAll('#settings-gfx-btns [data-gfx]').forEach((b) =>
@@ -3537,24 +4477,6 @@ class SmashyKartApp {
       quickCamBtn.classList.toggle('pov-active', s.cameraMode === 'pov');
     }
 
-    // Highlight matching 1-tap garage preset pill if active
-    const presetChecks = {
-      balanced: [1.0, 1.0, 1.0],
-      drift: [1.15, 1.45, 0.85],
-      speed: [1.5, 1.15, 0.9],
-      tank: [0.95, 0.85, 1.7],
-    };
-    document.querySelectorAll('#garage-preset-btns .preset-pill').forEach((pill) => {
-      const target = presetChecks[pill.dataset.gpreset];
-      const isMatch = Boolean(
-        target &&
-          Math.abs(dispSpeed - target[0]) < 0.03 &&
-          Math.abs(dispDrift - target[1]) < 0.03 &&
-          Math.abs(dispMass - target[2]) < 0.03
-      );
-      pill.classList.toggle('active', isMatch);
-    });
-
     this._setSettingsTab(this.activeSettingsTab || 'camera');
     this._updateHudKeycaps();
     this._renderKeybindsList();
@@ -3562,8 +4484,10 @@ class SmashyKartApp {
     this._syncHudEditorInspector();
     this._syncInstallAppUi();
     this._renderPeopleGrid();
+    this._syncGarageTuningUi();
     this._renderCopVehicleGrid();
     this._renderVehicleGrid();
+    this._renderAbilityTuning();
     this._renderAbilityMixer();
     this._updateSoundLobbyBanner();
     this._syncSimPersonalSettings();
@@ -3578,8 +4502,16 @@ class SmashyKartApp {
     const inRoom = Boolean(this.net.roomCode);
     document.getElementById('lobby-entry').classList.toggle('hidden', inRoom);
     document.getElementById('lobby-room').classList.toggle('hidden', !inRoom);
+    document.getElementById('lobby-footer')?.classList.toggle('hidden', !inRoom);
+    document.querySelectorAll('#lobby-modal .editor-nav-pill').forEach((pill) => {
+      pill.classList.toggle('active', pill.dataset.openEditor === 'lobby');
+    });
     if (inRoom && this.net.roomState) {
       this._renderLobbyRoom(this.net.roomState);
+    } else if (!inRoom) {
+      for (const id of ['lobby-role-pills', 'lobby-mode-pills', 'btn-lobby-car', 'btn-lobby-photo']) {
+        document.getElementById(id)?.classList.remove('locked-ctrl');
+      }
     }
   }
 
@@ -3619,6 +4551,7 @@ class SmashyKartApp {
     document.getElementById('lobby-error').classList.add('hidden');
     this._setLobbyStatus(`🔍 Connecting to room ${clean}...`);
     this._requestWakeLock();
+    this._snapshotPreRoomSettings();
     try {
       await this.net.joinRoom(clean, this._buildLocalNetProfile());
     } catch {
@@ -3649,13 +4582,10 @@ class SmashyKartApp {
         this.settings.lobbyRules = {
           ...(this.settings.lobbyRules || {}),
           shareHostSounds: this.settings.lobbyRules?.shareHostSounds !== false,
-          universalSpeedMult: this.settings.speedMult || 1.0,
-          universalDriftMult: this.settings.driftMult || 1.0,
-          universalMassMult: this.settings.massMult || 1.0,
-          universalScaleMult: this.settings.scaleMult || 1.0,
           universalVehicleId: this.settings.vehicleId || 'sedan',
           universalCharacterMode: this.settings.characterMode || 'car_driver',
         };
+        this._syncUniversalRulesFromRacersTeam();
         saveSettings(this.settings);
         await this.net.createRoom(this._buildLocalNetProfile(), this.settings);
       } catch {
@@ -3671,11 +4601,18 @@ class SmashyKartApp {
       this.isReadyInLobby = true;
       this._joinPartyRoom(code);
     });
+    document.getElementById('join-code-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('btn-join-room')?.click();
+      }
+    });
 
     document.getElementById('btn-leave-room').addEventListener('click', () => {
       this.net.leaveRoom();
       this._wasHost = false;
       this._lobbyHostName = '';
+      this._restoreLocalSettings();
       this.sound.clearLobbySounds?.();
       window.history.replaceState({}, '', window.location.pathname);
       this._refreshAllUiFromSettings();
@@ -3735,6 +4672,7 @@ class SmashyKartApp {
     this.net.on('kicked', (msg) => {
       this._wasHost = false;
       this._lobbyHostName = '';
+      this._restoreLocalSettings();
       this.sound.clearLobbySounds?.();
       window.history.replaceState({}, '', window.location.pathname);
       this._refreshAllUiFromSettings();
@@ -3766,6 +4704,7 @@ class SmashyKartApp {
       this._setLobbyStatus('');
       document.getElementById('lobby-entry').classList.add('hidden');
       document.getElementById('lobby-room').classList.remove('hidden');
+      document.getElementById('lobby-footer')?.classList.remove('hidden');
       if (msg.room) this._renderLobbyRoom(msg.room);
       this._updateLobbyConnPill('online');
       this._updateSoundLobbyBanner();
@@ -3780,6 +4719,9 @@ class SmashyKartApp {
 
       this._ingestRoomAvatars(room.players || []);
       if (!wasHost && isNowHost) {
+        if (room.settings) {
+          this._applyHostSettings(room.settings);
+        }
         this.sound.clearLobbySounds?.();
         this.net.clearAllHostSounds?.();
         this._pushAllHostSoundsToLobby();
@@ -3844,7 +4786,10 @@ class SmashyKartApp {
       this._beginPartyCountdown(msg);
     });
 
-    this.net.on('match_start', () => {
+    this.net.on('match_start', (msg) => {
+      if (msg?.settings) {
+        this._applyHostSettings(msg.settings);
+      }
       if (this.mode === 'countdown') {
         this.countdownLeft = 0;
         this.mode = 'playing_party';
@@ -3870,12 +4815,82 @@ class SmashyKartApp {
 
     this.net.on('pvp_bump', (bump) => {
       if (!bump || bump.fromId === this.net.playerId) return;
+      const targetId = typeof bump.targetId === 'string' ? bump.targetId.trim() : '';
+      if (!targetId || targetId !== String(this.net.playerId)) return;
       this.sim.applyIncomingPvpBump(bump);
       this.cameraShake = Math.max(this.cameraShake, 0.7);
       this.sound.playEvent('crash', 0.85);
       this._triggerHaptic([24, 28, 34]);
       if (bump.fromName) {
         this._showChaosToast(`💥 ${bump.fromName} SLAMMED YOU!`);
+      }
+    });
+
+    this.net.on('building_damage', (msg) => {
+      if (!msg || msg.playerId === this.net.playerId) return;
+      const destructibleOn = Boolean(
+        this.settings.destructibleBuildingsEnabled || this.world?.options?.destructibleBuildingsEnabled
+      );
+      if (!destructibleOn || !this.world) return;
+      const entries = Array.isArray(msg.events) && msg.events.length > 0 ? msg.events : [msg];
+      for (const entry of entries) {
+        if (!entry || typeof entry.buildingId !== 'string' || !entry.buildingId) continue;
+        if (typeof this.world.applyBuildingDamageSync === 'function') {
+          this.world.applyBuildingDamageSync(entry);
+          continue;
+        }
+        const prev = this.world.getBuildingState?.(entry.buildingId);
+        if (!prev || !(prev.maxHp > 0)) continue;
+        const targetDestroyed = Boolean(
+          prev.destroyed || entry.destroyed || (Number.isFinite(Number(entry.damageFrac)) && Number(entry.damageFrac) >= 1)
+        );
+        const incomingFrac = Number.isFinite(Number(entry.damageFrac))
+          ? Math.max(0, Math.min(1, Number(entry.damageFrac)))
+          : Number.isFinite(Number(entry.hp)) && prev.maxHp > 0
+            ? Math.max(0, Math.min(1, 1 - Number(entry.hp) / prev.maxHp))
+            : targetDestroyed
+              ? 1
+              : 0;
+        const nextFrac = targetDestroyed ? 1 : Math.max(prev.damageFrac || 0, incomingFrac);
+        if (prev.destroyed || (!targetDestroyed && nextFrac <= (prev.damageFrac || 0) + 1e-4)) {
+          continue;
+        }
+        const bObj = this.world._findBuildingById?.(entry.buildingId);
+        const fx = Number.isFinite(Number(entry.x)) ? Number(entry.x) : (bObj?.x ?? 0);
+        const fy = Number.isFinite(Number(entry.y)) ? Number(entry.y) : 1.0;
+        const fz = Number.isFinite(Number(entry.z)) ? Number(entry.z) : (bObj?.z ?? 0);
+        const nextHp = targetDestroyed ? 0 : Math.max(0, prev.maxHp * (1 - nextFrac));
+        if (this.world.buildingStates instanceof Map) {
+          this.world.buildingStates.set(entry.buildingId, {
+            hp: nextHp,
+            maxHp: prev.maxHp,
+            damageFrac: nextFrac,
+            destroyed: targetDestroyed,
+            lastDamageTime: this.world.time || 0,
+            lastImpactPos: { x: fx, y: fy, z: fz },
+          });
+        }
+        this.world.buildingVersion = (this.world.buildingVersion || 0) + 1;
+        const cKey =
+          (typeof entry.chunkKey === 'string' && entry.chunkKey) ||
+          this.world._extractChunkKey?.(entry.buildingId) ||
+          null;
+        if (cKey) {
+          this.world.chunkBuildingVersions?.set(
+            cKey,
+            (this.world.chunkBuildingVersions.get(cKey) || 0) + 1
+          );
+          this.world.dirtyBuildingChunkKeys?.add(cKey);
+        }
+        const newlyDestroyed = targetDestroyed && !prev.destroyed;
+        if (newlyDestroyed) {
+          this.renderer.spawnDebris(fx, Math.max(0.8, fy), fz, bObj?.color || '#64748b', 16, 18, 0.62);
+          this.renderer.spawnSmoke?.(fx, Math.max(0.8, fy) + 0.8, fz, '#475569', 6, 1.35);
+          this.sound.playEvent('crash', 0.8);
+        } else {
+          this.renderer.spawnDebris(fx, Math.max(0.6, fy), fz, bObj?.color || '#94a3b8', 6, 11, 0.42);
+          this.sound.playEvent('smash', 0.55);
+        }
       }
     });
 
@@ -3923,9 +4938,12 @@ class SmashyKartApp {
   _bindHostManagerControls() {
     const syncHostRules = () => {
       saveSettings(this.settings);
+      this.sim.updateSettings(this.settings);
+      this.world?.updateOptions?.(this._getWorldResetOptions());
       this._refreshAllUiFromSettings();
       if (this.net.roomCode && this.net.isHost) {
-        this.net.updateRoomSettings(this.settings);
+        this._broadcastHostSettings();
+        this._syncHostRuleChipsUi();
       }
       if (this.net.roomState) this._renderLobbyRoom(this.net.roomState);
     };
@@ -3948,12 +4966,15 @@ class SmashyKartApp {
         rules.universalMassMult = 1.0;
         rules.universalScaleMult = 1.0;
         this.settings.aiCopsEnabled = true;
+        this.settings.civilianOnlyAi = false;
+        this.settings.destructibleBuildingsEnabled = false;
+        this.settings.buildingDestructionLevel = BUILDING_DESTRUCTION_BOUNDS.default;
         this.settings.instantCopMissileReload = false;
-        if (this.net.roomState?.settings) {
-          this.net.roomState.settings.instantCopMissileReload = false;
-        }
+        this.settings.vehicleTuning = createDefaultVehicleTuning();
+        this.settings.abilityTuning = createDefaultAbilityTuning();
         this.settings.speedMult = 1.0;
         this.settings.driftMult = 1.0;
+        this.settings.accelMult = 1.0;
         this.settings.massMult = 1.0;
         this.settings.scaleMult = 1.0;
         this.settings.copIntensity = 1.0;
@@ -3964,42 +4985,39 @@ class SmashyKartApp {
         this.settings.itemWeights = createDefaultItemWeights();
         for (const ab of ABILITIES) this.settings.enabledItems[ab.id] = true;
         this.abilities.updateSettings(this.settings);
-        this.world.reset(this.settings.worldSeed, this.settings.biome, {
-          itemBoxDensity: this.settings.itemBoxDensity,
-          sugarBoxRate: this.settings.sugarBoxRate,
-        });
+        this.sim.updateSettings(this.settings);
+        this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
       } else if (p === 'same_car') {
         rules.lockStats = true;
         rules.allowCarChoice = false;
         rules.allowModeChoice = false;
         rules.universalVehicleId = this.settings.vehicleId || 'sedan';
         rules.universalCharacterMode = this.settings.characterMode || 'car_driver';
-        rules.universalSpeedMult = 1.0;
-        rules.universalDriftMult = 1.0;
-        rules.universalMassMult = 1.0;
-        rules.universalScaleMult = 1.0;
-        this.settings.speedMult = 1.0;
+        this.settings.vehicleTuning = createDefaultVehicleTuning();
+        this._syncUniversalRulesFromRacersTeam();
       } else if (p === 'all_foot') {
         rules.lockStats = true;
         rules.allowModeChoice = false;
         rules.universalCharacterMode = 'runner';
         this.settings.characterMode = 'runner';
-        rules.universalSpeedMult = 1.1;
-        this.settings.speedMult = 1.1;
+        const vt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+        vt.racers.team.speedMult = 1.1;
+        this.settings.vehicleTuning = sanitizeVehicleTuning(vt);
+        this._syncUniversalRulesFromRacersTeam();
         this.settings.startStars = 3;
       } else if (p === 'turbo') {
         rules.lockStats = true;
-        rules.universalSpeedMult = 1.35;
-        rules.universalDriftMult = 1.15;
-        this.settings.speedMult = 1.35;
-        this.settings.driftMult = 1.15;
+        const vt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+        vt.racers.team.speedMult = 1.35;
+        vt.racers.team.driftMult = 1.15;
+        vt.cops.team.speedMult = 1.35;
+        vt.cops.team.driftMult = 1.15;
+        this.settings.vehicleTuning = sanitizeVehicleTuning(vt);
+        this._syncUniversalRulesFromRacersTeam();
         this.settings.itemBoxDensity = 2.0;
         this.settings.copIntensity = 1.4;
         this.settings.startStars = 3;
-        this.world.reset(this.settings.worldSeed, this.settings.biome, {
-          itemBoxDensity: this.settings.itemBoxDensity,
-          sugarBoxRate: this.settings.sugarBoxRate,
-        });
+        this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
       }
 
       document.querySelectorAll('#host-preset-btns .preset-pill').forEach((el) =>
@@ -4013,9 +5031,14 @@ class SmashyKartApp {
       const btn = e.target.closest('[data-uspeed]');
       if (!btn || !this.net.isHost) return;
       const spd = Number(btn.dataset.uspeed) || 1.0;
-      this.settings.speedMult = spd;
+      const vt = sanitizeVehicleTuning(this.settings.vehicleTuning);
+      vt.racers.team.speedMult = spd;
+      vt.cops.team.speedMult = spd;
+      this.settings.vehicleTuning = sanitizeVehicleTuning(vt);
+      this.settings.speedMult = 1.0;
       this.settings.lobbyRules.universalSpeedMult = spd;
       this.settings.lobbyRules.lockStats = true;
+      this.sim.updateSettings(this.settings);
       syncHostRules();
     });
 
@@ -4024,10 +5047,7 @@ class SmashyKartApp {
       const btn = e.target.closest('[data-ubiome]');
       if (!btn || !this.net.isHost) return;
       this.settings.biome = btn.dataset.ubiome;
-      this.world.reset(this.settings.worldSeed, this.settings.biome, {
-        itemBoxDensity: this.settings.itemBoxDensity,
-        sugarBoxRate: this.settings.sugarBoxRate,
-      });
+      this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
       syncHostRules();
     });
 
@@ -4076,14 +5096,11 @@ class SmashyKartApp {
       if (this.settings.instantCopMissileReload && this.sim.localPlayer) {
         this.sim.localPlayer.copMissileCooldown = 0;
       }
-      if (this.net.roomState?.settings) {
-        this.net.roomState.settings.instantCopMissileReload = this.settings.instantCopMissileReload;
-      }
       syncHostRules();
       this._showChaosToast(
         this.settings.instantCopMissileReload
           ? '⚡ Instant Heli & Tank Missile Reload ON — shoot as fast as you tap!'
-          : '⏳ Heli & Tank Missile Reload back to 2.0s'
+          : '⏳ Heli & Tank Missile Reload back to configured speed'
       );
     });
     const permShareSoundsEl = document.getElementById('perm-share-sounds');
@@ -4102,94 +5119,154 @@ class SmashyKartApp {
       }
       this._updateSoundLobbyBanner();
     });
+    const permCivOnlyEl = document.getElementById('perm-civilian-only-ai');
+    permCivOnlyEl?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      this.settings.civilianOnlyAi = Boolean(permCivOnlyEl.checked);
+      if (this.settings.civilianOnlyAi) {
+        this.sim.cops.length = 0;
+        this.sim.traffic = (this.sim.traffic || []).filter((car) => car && !car.isOutlaw);
+        if (this.sim.localPlayer) this.sim.localPlayer.bustedProgress = 0;
+      }
+      this.sim.updateSettings(this.settings);
+      if (this.mode === 'attract') this._respawnAttractHero();
+      syncHostRules();
+      this._showChaosToast(
+        this.settings.civilianOnlyAi
+          ? '🚗 Civilian-Only AI Mode ON for Party!'
+          : '🚔 Normal AI Police & Outlaws restored!'
+      );
+    });
+
+    const permDestructEl = document.getElementById('perm-destructible-buildings');
+    permDestructEl?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      this.settings.destructibleBuildingsEnabled = Boolean(permDestructEl.checked);
+      this.sim.updateSettings(this.settings);
+      this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
+      if (this.mode === 'attract') this._respawnAttractHero();
+      syncHostRules();
+      this._showChaosToast(
+        this.settings.destructibleBuildingsEnabled
+          ? '🏚️ Destructible Buildings ON for Party!'
+          : '🏢 Buildings set to Solid for Party'
+      );
+    });
+
     bindPerm('perm-lock-stats', 'lockStats');
     bindPerm('perm-allow-car', 'allowCarChoice');
     bindPerm('perm-allow-mode', 'allowModeChoice');
     bindPerm('perm-allow-photos', 'allowCustomPhotos');
   }
 
+  _snapshotPreRoomSettings() {
+    if (this._preRoomSettings) return;
+    try {
+      this._preRoomSettings = sanitizeClientSettings(JSON.parse(JSON.stringify(this.settings)));
+    } catch {
+      this._preRoomSettings = sanitizeClientSettings(this.settings);
+    }
+  }
+
+  _restoreLocalSettings() {
+    if (!this._preRoomSettings) return;
+    const restored = sanitizeClientSettings(this._preRoomSettings);
+    this._preRoomSettings = null;
+    const personalKeys = [
+      'playerName',
+      'cameraMode',
+      'povFov',
+      'cameraShakeMult',
+      'graphicsQuality',
+      'speedUnit',
+      'touchStyle',
+      'autoAccelerate',
+      'invertSteer',
+      'steerSensitivity',
+      'steerDeadzone',
+      'showTouchControlsDesktop',
+      'showKeyHints',
+      'showSpeedometer',
+      'showMinimap',
+      'showFps',
+      'showQuickCamBtn',
+      'screenEffects',
+      'haptics',
+      'soundVolume',
+      'sfxEngineVol',
+      'sfxActionVol',
+      'hudLayoutPreset',
+      'hudLayout',
+      'keybinds',
+      'customCopsEnabled',
+    ];
+    for (const k of personalKeys) {
+      if (Object.hasOwn(this.settings, k)) {
+        restored[k] = this.settings[k];
+      }
+    }
+    this.settings = sanitizeClientSettings(restored);
+    saveSettings(this.settings);
+    this.sim?.updateSettings?.(this.settings);
+    this.abilities?.updateSettings?.(this.settings);
+    this.world?.updateOptions?.(this._getWorldResetOptions());
+  }
+
   _applyHostSettings(rs) {
     if (!rs) return;
+    if (!this.net.isHost) {
+      this._snapshotPreRoomSettings();
+    }
     const prevBiome = this.settings.biome;
     const prevBoxDensity = this.settings.itemBoxDensity;
     const prevSugarRate = this.settings.sugarBoxRate;
     const prevAiCops = this.settings.aiCopsEnabled;
+    const prevCivOnly = Boolean(this.settings.civilianOnlyAi);
+    const prevDestruct = Boolean(this.settings.destructibleBuildingsEnabled);
+    const prevDestructLvl = this.settings.buildingDestructionLevel;
+    const prevRole = this.settings.playerRole;
 
-    if (rs.biome) this.settings.biome = rs.biome;
-    if (rs.aiCopsEnabled !== undefined) {
-      this.settings.aiCopsEnabled = Boolean(rs.aiCopsEnabled);
+    this.settings = applyHostSettingsToClient(this.settings, rs, {
+      isHost: Boolean(this.net.isHost),
+    });
+
+    if (this.settings.instantCopMissileReload && this.sim.localPlayer) {
+      this.sim.localPlayer.copMissileCooldown = 0;
     }
-    if (rs.instantCopMissileReload !== undefined) {
-      this.settings.instantCopMissileReload = Boolean(rs.instantCopMissileReload);
-      if (this.sim?.settings) {
-        this.sim.settings.instantCopMissileReload = this.settings.instantCopMissileReload;
-      }
-      if (this.settings.instantCopMissileReload && this.sim.localPlayer) {
-        this.sim.localPlayer.copMissileCooldown = 0;
-      }
+    if (this.settings.lobbyRules?.shareHostSounds === false) {
+      this.sound.clearLobbySounds?.();
+    } else if (this.net.roomCode && !this.net.isHost) {
+      this.sound.setLobbyOverride?.(true, this._getLobbyHostName());
     }
-    if (rs.copIntensity !== undefined) this.settings.copIntensity = rs.copIntensity;
-    if (rs.startStars !== undefined) this.settings.startStars = rs.startStars;
-    if (rs.trafficDensity !== undefined) this.settings.trafficDensity = rs.trafficDensity;
-    if (rs.itemBoxDensity !== undefined) {
-      this.settings.itemBoxDensity = Number(
-        clampNum(rs.itemBoxDensity, 0.1, 5.0, this.settings.itemBoxDensity ?? 1.2).toFixed(2)
-      );
+    if (prevRole !== this.settings.playerRole && this.net.roomCode) {
+      this.net.updateProfile(this._buildLocalNetProfile());
     }
-    if (rs.sugarBoxRate !== undefined) {
-      this.settings.sugarBoxRate = Number(
-        clampNum(rs.sugarBoxRate, 0, 5.0, this.settings.sugarBoxRate ?? 1.0).toFixed(2)
-      );
-    }
-    if (rs.gravityMult !== undefined) this.settings.gravityMult = rs.gravityMult;
-    if (rs.nukeKillDoubleOdds !== undefined) {
-      this.settings.nukeKillDoubleOdds = Boolean(rs.nukeKillDoubleOdds);
-    }
-    if (rs.enabledItems) this.settings.enabledItems = { ...this.settings.enabledItems, ...rs.enabledItems };
-    if (rs.itemWeights) {
-      this.settings.itemWeights = cloneItemWeights({
-        ...(this.settings.itemWeights || {}),
-        ...rs.itemWeights,
-      });
-    }
-    if (rs.lobbyRules) {
-      this.settings.lobbyRules = { ...this.settings.lobbyRules, ...rs.lobbyRules };
-      if (this.settings.lobbyRules.shareHostSounds === false) {
-        this.sound.clearLobbySounds?.();
-      } else if (this.net.roomCode && !this.net.isHost) {
-        this.sound.setLobbyOverride?.(true, this._getLobbyHostName());
-      }
-      if (this.settings.lobbyRules.allowModeChoice === false && this.settings.lobbyRules.universalCharacterMode) {
-        this.settings.characterMode = this.settings.lobbyRules.universalCharacterMode;
-      }
-      if (this.settings.lobbyRules.allowCarChoice === false && this.settings.lobbyRules.universalVehicleId) {
-        this.settings.vehicleId = this.settings.lobbyRules.universalVehicleId;
-      }
-      if (this.settings.lobbyRules.allowPlayerCops === false && this.settings.playerRole === 'cop') {
-        this.settings.playerRole = 'runner';
-        if (this.net.roomCode) {
-          this.net.updateProfile(this._buildLocalNetProfile());
-        }
-      }
-    }
-    if (!this.settings.aiCopsEnabled) {
+    if (!this.settings.aiCopsEnabled || this.settings.civilianOnlyAi) {
       this.sim.cops.length = 0;
+      if (this.settings.civilianOnlyAi) {
+        this.sim.traffic = (this.sim.traffic || []).filter((car) => car && !car.isOutlaw);
+      }
       if (this.sim.localPlayer) this.sim.localPlayer.bustedProgress = 0;
     }
+    this.sim.updateSettings(this.settings);
+    this.abilities.updateSettings(this.settings);
     if (
       this.mode === 'attract' &&
       (prevBiome !== this.settings.biome ||
         prevBoxDensity !== this.settings.itemBoxDensity ||
         prevSugarRate !== this.settings.sugarBoxRate ||
-        prevAiCops !== this.settings.aiCopsEnabled)
+        prevAiCops !== this.settings.aiCopsEnabled ||
+        prevCivOnly !== Boolean(this.settings.civilianOnlyAi) ||
+        prevDestruct !== Boolean(this.settings.destructibleBuildingsEnabled) ||
+        prevDestructLvl !== this.settings.buildingDestructionLevel)
     ) {
-      this.world.reset(this.settings.worldSeed, this.settings.biome, {
-        itemBoxDensity: this.settings.itemBoxDensity,
-        sugarBoxRate: this.settings.sugarBoxRate,
-      });
-      if (this.settings.aiCopsEnabled) this._respawnAttractHero();
+      this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
+      if (this.settings.aiCopsEnabled && !this.settings.civilianOnlyAi) {
+        this._respawnAttractHero();
+      }
+    } else {
+      this.world?.updateOptions?.(this._getWorldResetOptions());
     }
-    this.abilities.updateSettings(this.settings);
     this._refreshAllUiFromSettings();
   }
 
@@ -4211,8 +5288,9 @@ class SmashyKartApp {
     document.getElementById('room-qr-box').innerHTML = this.net.getQrCodeSvg(room.code, { margin: 3 });
     this._updateLobbyConnPill();
 
-    const rules = room.settings?.lobbyRules || this.settings.lobbyRules || {};
     const isHost = Boolean(this.net.isHost);
+    const rs = isHost ? (this.settings || room?.settings || {}) : (room?.settings || this.settings || {});
+    const rules = rs.lobbyRules || this.settings.lobbyRules || {};
 
     // Sync Host Manager Panel vs Guest Rules Summary Banner
     const hostPanel = document.getElementById('host-manager-panel');
@@ -4222,12 +5300,16 @@ class SmashyKartApp {
 
     if (isHost) {
       const aiCopsChk = document.getElementById('perm-ai-cops');
-      if (aiCopsChk) aiCopsChk.checked = room.settings?.aiCopsEnabled !== false;
+      if (aiCopsChk) aiCopsChk.checked = rs.aiCopsEnabled !== false;
+      const civOnlyChk = document.getElementById('perm-civilian-only-ai');
+      if (civOnlyChk) civOnlyChk.checked = Boolean(rs.civilianOnlyAi);
+      const destructChk = document.getElementById('perm-destructible-buildings');
+      if (destructChk) destructChk.checked = Boolean(rs.destructibleBuildingsEnabled);
       const allowCopsChk = document.getElementById('perm-allow-cops');
       if (allowCopsChk) allowCopsChk.checked = rules.allowPlayerCops !== false;
       const instantReloadOn = Boolean(
-        room.settings?.instantCopMissileReload !== undefined
-          ? room.settings.instantCopMissileReload
+        rs.instantCopMissileReload !== undefined
+          ? rs.instantCopMissileReload
           : this.settings.instantCopMissileReload
       );
       const instantReloadChk = document.getElementById('perm-instant-cop-reload');
@@ -4241,14 +5323,18 @@ class SmashyKartApp {
       document.getElementById('perm-allow-car').checked = rules.allowCarChoice !== false;
       document.getElementById('perm-allow-mode').checked = rules.allowModeChoice !== false;
       document.getElementById('perm-allow-photos').checked = rules.allowCustomPhotos !== false;
-      const curSpd = Number(rules.universalSpeedMult || 1.0);
+      const effRacerTeamSpd = Number(rs.vehicleTuning?.racers?.team?.speedMult ?? rules.universalSpeedMult ?? 1.0);
       document.querySelectorAll('#host-univ-speed .seg-btn').forEach((b) =>
-        b.classList.toggle('active', Math.abs(Number(b.dataset.uspeed) - curSpd) < 0.04)
+        b.classList.toggle('active', Math.abs(Number(b.dataset.uspeed) - effRacerTeamSpd) < 0.04)
       );
-      const curBiome = room.settings?.biome || this.settings.biome;
+      const curBiome = rs.biome || this.settings.biome;
       document.querySelectorAll('#host-univ-map .seg-btn').forEach((b) =>
         b.classList.toggle('active', b.dataset.ubiome === curBiome)
       );
+      const hostChipsEl = document.getElementById('host-active-rules-chips');
+      if (hostChipsEl) {
+        hostChipsEl.innerHTML = this._buildRoomRuleChipsHtml(rs);
+      }
     } else {
       this._updateGuestRulesBanner(room);
     }
@@ -4324,35 +5410,74 @@ class SmashyKartApp {
     readyBtn.textContent = this.isReadyInLobby ? '✓ Ready!' : 'Tap When Ready';
   }
 
+  _buildRoomRuleChipsHtml(rsInput) {
+    const rs = rsInput || this.settings || {};
+    const rules = rs.lobbyRules || this.settings.lobbyRules || {};
+    const biomeObj = BIOMES[rs.biome || 'city'] || BIOMES.city;
+    const vt = sanitizeVehicleTuning(rs.vehicleTuning);
+    const at = sanitizeAbilityTuning(rs.abilityTuning);
+
+    const hasCustomVehicles =
+      RACER_TUNING_KEYS.some((k) => Math.abs(vt.racers.team[k] - VEHICLE_TUNING_BOUNDS[k].default) > 1e-4) ||
+      COP_TUNING_KEYS.some((k) => Math.abs(vt.cops.team[k] - VEHICLE_TUNING_BOUNDS[k].default) > 1e-4) ||
+      Object.keys(vt.racers.perVehicle || {}).length > 0 ||
+      Object.keys(vt.cops.perVehicle || {}).length > 0;
+
+    const hasCustomAbilities = ABILITY_TUNING_IDS.some((abId) => {
+      const fields = ABILITY_TUNING_DEFS[abId].fields;
+      return Object.entries(fields).some(([fk, fd]) => Math.abs((at[abId]?.[fk] ?? fd.default) - fd.default) > 1e-4);
+    });
+
+    const spdPct = Math.round((vt.racers.team.speedMult ?? rules.universalSpeedMult ?? 1.0) * 100);
+    const destructOn = Boolean(rs.destructibleBuildingsEnabled);
+    const destructPct = Math.round(clampNum(rs.buildingDestructionLevel, BUILDING_DESTRUCTION_BOUNDS.min, BUILDING_DESTRUCTION_BOUNDS.max, 1.0) * 100);
+    const instantReloadOn = Boolean(rs.instantCopMissileReload);
+    const civOnlyOn = Boolean(rs.civilianOnlyAi);
+
+    const chips = [
+      { label: biomeObj.name, cls: '' },
+      civOnlyOn
+        ? { label: '🚗 Civilian-Only AI', cls: 'is-accent' }
+        : rs.aiCopsEnabled === false
+          ? { label: '🚫 AI Cops OFF', cls: 'is-warn' }
+          : { label: '🚔 AI Cops ON', cls: '' },
+      destructOn
+        ? { label: `🏚️ Destructible Buildings ${destructPct}%`, cls: 'is-accent' }
+        : { label: '🏢 Solid Buildings', cls: '' },
+      rules.allowPlayerCops === false
+        ? { label: '🔒 Police Team Disabled', cls: 'is-warn' }
+        : { label: '🚔 Police Team Open', cls: '' },
+      ...(instantReloadOn ? [{ label: '⚡ Instant Heli/Tank Missiles', cls: 'is-accent' }] : []),
+      { label: '♾️ Unlimited Active Missiles', cls: '' },
+      rules.lockStats !== false
+        ? { label: `🔒 Host Tuning Locked (${spdPct}%)`, cls: '' }
+        : { label: '🔓 Custom Car Tuning Allowed', cls: 'is-accent' },
+      ...(hasCustomVehicles ? [{ label: '🛠️ Custom Racer/Cop Overrides', cls: 'is-accent' }] : []),
+      ...(hasCustomAbilities ? [{ label: '⚡ Custom Ability Tuning', cls: 'is-accent' }] : []),
+      rules.allowCarChoice === false
+        ? { label: '🔒 Same Car Forced', cls: 'is-warn' }
+        : { label: 'Any Car', cls: '' },
+      rules.allowModeChoice === false
+        ? { label: '🔒 Mode Locked', cls: 'is-warn' }
+        : { label: 'Any Mode', cls: '' },
+    ];
+
+    const lobbySoundCount =
+      typeof this.sound.getLobbySoundCount === 'function' ? this.sound.getLobbySoundCount() : 0;
+    if (rules.shareHostSounds !== false && (this.net.isHost || lobbySoundCount > 0)) {
+      chips.push({ label: '🎙️ Host Sounds ON', cls: 'is-accent' });
+    }
+
+    return chips
+      .map((c) => `<span class="guest-rule-chip${c.cls ? ` ${c.cls}` : ''}">${this._escapeHtml(c.label)}</span>`)
+      .join('');
+  }
+
   _updateGuestRulesBanner(room = this.net.roomState) {
     const guestBanner = document.getElementById('guest-rules-banner');
     if (!guestBanner || this.net.isHost) return;
     const rs = room?.settings || this.settings || {};
-    const rules = rs.lobbyRules || this.settings.lobbyRules || {};
-    const spdPct = Math.round((rules.universalSpeedMult || 1.0) * 100);
-    const biomeObj = BIOMES[rs.biome || 'city'] || BIOMES.city;
-    const aiCopsStatus = rs.aiCopsEnabled === false ? '🚫 AI Cops OFF' : '🚔 AI Cops ON';
-    const playerCopsStatus =
-      rules.allowPlayerCops === false ? '🔒 Police Team Disabled' : '🚔 Police Team Open';
-    const instantReloadOn =
-      rs.instantCopMissileReload !== undefined
-        ? Boolean(rs.instantCopMissileReload)
-        : Boolean(this.settings.instantCopMissileReload);
-    const parts = [
-      aiCopsStatus,
-      playerCopsStatus,
-      ...(instantReloadOn ? ['⚡ Instant Heli/Tank Missiles'] : []),
-      rules.lockStats !== false ? `🔒 Equal ${spdPct}% Speed & Stats` : '🔓 Custom Car Tuning Allowed',
-      biomeObj.name,
-      rules.allowCarChoice === false ? '🔒 Same Car Forced' : 'Any Car',
-      rules.allowModeChoice === false ? '🔒 Mode Locked' : 'Any Mode',
-    ];
-    const lobbySoundCount =
-      typeof this.sound.getLobbySoundCount === 'function' ? this.sound.getLobbySoundCount() : 0;
-    if (rules.shareHostSounds !== false && lobbySoundCount > 0) {
-      parts.push('🎙️ Host Sounds ON');
-    }
-    guestBanner.textContent = `👑 Lobby Manager Rules: ${parts.join(' · ')}`;
+    guestBanner.innerHTML = `<div class="guest-rules-head">👑 Lobby Manager Rules</div><div id="guest-rule-chips" class="guest-rule-chips">${this._buildRoomRuleChipsHtml(rs)}</div>`;
   }
 
   // ======================== MATCH START / GAME LOOP ========================
@@ -4371,15 +5496,12 @@ class SmashyKartApp {
   }
 
   _respawnAttractHero() {
-    this.world.reset(this.settings.worldSeed, this.settings.biome, {
-      itemBoxDensity: this.settings.itemBoxDensity,
-      sugarBoxRate: this.settings.sugarBoxRate,
-    });
+    this.world.reset(this.settings.worldSeed, this.settings.biome, this._getWorldResetOptions());
     this.abilities.updateSettings(this.settings);
-    const aiCopsOn = this.settings.aiCopsEnabled !== false;
+    const aiCopsOn = this.settings.aiCopsEnabled !== false && !this.settings.civilianOnlyAi;
     this.sim.resetRun(this.settings.worldSeed, {
       ...this.settings,
-      aiCopsEnabled: aiCopsOn,
+      aiCopsEnabled: this.settings.aiCopsEnabled !== false,
       startStars: aiCopsOn ? 2 : 1,
       autoAccelerate: true,
       playerId: 'local',
@@ -4395,7 +5517,7 @@ class SmashyKartApp {
         this.sim._spawnCop(this.sim.localPlayer);
         safety++;
       }
-    } else if (!aiCopsOn) {
+    } else {
       this.sim.cops.length = 0;
     }
   }
@@ -4412,6 +5534,7 @@ class SmashyKartApp {
     }
     this._wasHost = false;
     this._lobbyHostName = '';
+    this._restoreLocalSettings();
     this.sound.clearLobbySounds?.();
     this._updateSoundLobbyBanner();
     const freshSeed = Math.floor(100000 + Math.random() * 899999);
@@ -4420,10 +5543,7 @@ class SmashyKartApp {
     this.partyStandings = [];
     this._clearTouchState();
 
-    this.world.reset(freshSeed, this.settings.biome, {
-      itemBoxDensity: this.settings.itemBoxDensity,
-      sugarBoxRate: this.settings.sugarBoxRate,
-    });
+    this.world.reset(freshSeed, this.settings.biome, this._getWorldResetOptions());
     this.abilities.updateSettings(this.settings);
     this._syncAllPhotoTextures();
     this.sim.resetRun(freshSeed, {
@@ -4437,6 +5557,7 @@ class SmashyKartApp {
     document.getElementById('lobby-modal')?.classList.add('hidden');
     document.getElementById('gameover-modal')?.classList.add('hidden');
     document.getElementById('settings-modal')?.classList.add('hidden');
+    this._hideModalsByIds(STUDIO_OVERLAY_MODAL_IDS);
     document.getElementById('spectator-bar')?.classList.add('hidden');
     document.getElementById('survivor-strip')?.classList.add('hidden');
     document.getElementById('hud')?.classList.remove('hidden');
@@ -4451,22 +5572,23 @@ class SmashyKartApp {
       document.body.classList.remove('editing-hud-layout');
       document.getElementById('hud-layout-editor')?.classList.add('hidden');
     }
+    this._clearTouchState();
+    if (!this.net.isHost) {
+      this._snapshotPreRoomSettings();
+    }
     const roomSettings = msg.settings || {};
-    const rules = roomSettings.lobbyRules || this.settings.lobbyRules || {};
-    const lockStats = rules.lockStats !== false;
-    const allowCar = rules.allowCarChoice !== false;
-    const allowMode = rules.allowModeChoice !== false;
+    const hostApplied = applyHostSettingsToClient(
+      this.settings,
+      {
+        ...roomSettings,
+        ...(msg.seed !== undefined ? { worldSeed: msg.seed } : {}),
+      },
+      { isHost: Boolean(this.net.isHost) }
+    );
+    this.settings = hostApplied;
+    const rules = hostApplied.lobbyRules || {};
     const allowPhotos = rules.allowCustomPhotos !== false;
     const allowPlayerCops = rules.allowPlayerCops !== false;
-    const roomAiCops =
-      roomSettings.aiCopsEnabled !== undefined
-        ? Boolean(roomSettings.aiCopsEnabled)
-        : this.settings.aiCopsEnabled !== false;
-    const roomInstantCopReload =
-      roomSettings.instantCopMissileReload !== undefined
-        ? Boolean(roomSettings.instantCopMissileReload)
-        : Boolean(this.settings.instantCopMissileReload);
-    this.settings.instantCopMissileReload = roomInstantCopReload;
 
     const players = (msg.players || []).map((p, idx) => ({
       ...p,
@@ -4480,53 +5602,21 @@ class SmashyKartApp {
     const localRole =
       !allowPlayerCops && !this.net.isHost
         ? 'runner'
-        : meInRoster?.playerRole || (this.settings.playerRole === 'cop' ? 'cop' : 'runner');
-    const localCopVehicleId = meInRoster?.copVehicleId || this.settings.copVehicleId || 'cop_heli';
-
-    const mergedItemBoxDensity = Number(
-      clampNum(roomSettings.itemBoxDensity ?? this.settings.itemBoxDensity, 0.1, 5.0, 1.2).toFixed(2)
-    );
-    const mergedSugarBoxRate = Number(
-      clampNum(roomSettings.sugarBoxRate ?? this.settings.sugarBoxRate, 0, 5.0, 1.0).toFixed(2)
-    );
-    const mergedItemWeights = cloneItemWeights(
-      roomSettings.itemWeights || this.settings.itemWeights
-    );
+        : meInRoster?.playerRole || (hostApplied.playerRole === 'cop' ? 'cop' : 'runner');
+    const localCopVehicleId = meInRoster?.copVehicleId || hostApplied.copVehicleId || 'cop_heli';
 
     const mergedSettings = {
-      ...this.settings,
+      ...hostApplied,
       isParty: true,
-      aiCopsEnabled: roomAiCops,
-      instantCopMissileReload: roomInstantCopReload,
       playerRole: localRole,
       copVehicleId: localCopVehicleId,
-      characterMode: allowMode ? this.settings.characterMode : rules.universalCharacterMode || 'car_driver',
-      vehicleId: allowCar ? this.settings.vehicleId : rules.universalVehicleId || 'sedan',
-      speedMult: lockStats ? rules.universalSpeedMult ?? 1.0 : this.settings.speedMult,
-      accelMult: lockStats ? rules.universalSpeedMult ?? 1.0 : this.settings.accelMult,
-      driftMult: lockStats ? rules.universalDriftMult ?? 1.0 : this.settings.driftMult,
-      massMult: lockStats ? rules.universalMassMult ?? 1.0 : this.settings.massMult,
-      scaleMult: lockStats ? rules.universalScaleMult ?? 1.0 : this.settings.scaleMult,
-      biome: roomSettings.biome || this.settings.biome,
-      copIntensity: roomSettings.copIntensity ?? this.settings.copIntensity,
-      startStars: roomSettings.startStars ?? this.settings.startStars,
-      trafficDensity: roomSettings.trafficDensity ?? this.settings.trafficDensity,
-      itemBoxDensity: mergedItemBoxDensity,
-      sugarBoxRate: mergedSugarBoxRate,
-      gravityMult: roomSettings.gravityMult ?? this.settings.gravityMult,
-      nukeKillDoubleOdds:
-        roomSettings.nukeKillDoubleOdds !== undefined
-          ? Boolean(roomSettings.nukeKillDoubleOdds)
-          : this.settings.nukeKillDoubleOdds !== false,
-      enabledItems: roomSettings.enabledItems || this.settings.enabledItems,
-      itemWeights: mergedItemWeights,
-      worldSeed: msg.seed,
+      worldSeed: msg.seed ?? hostApplied.worldSeed,
       playerId: this.net.playerId || 'local',
       avatarId: !allowPhotos
         ? 'default_hero'
         : this.net.playerId
           ? `net_${this.net.playerId}`
-          : this.settings.avatarId,
+          : hostApplied.avatarId,
     };
 
     // Register our own network avatarId texture so local & remote match
@@ -4537,10 +5627,7 @@ class SmashyKartApp {
 
     if (meInRoster) mergedSettings.spawnIndex = meInRoster.spawnIndex;
 
-    this.world.reset(msg.seed, mergedSettings.biome, {
-      itemBoxDensity: mergedSettings.itemBoxDensity,
-      sugarBoxRate: mergedSettings.sugarBoxRate,
-    });
+    this.world.reset(mergedSettings.worldSeed, mergedSettings.biome, this._getWorldResetOptions(mergedSettings));
     this.abilities.updateSettings(mergedSettings);
     this._syncAllPhotoTextures();
     this.sim.resetRun(msg.seed, mergedSettings, players);
@@ -4558,6 +5645,7 @@ class SmashyKartApp {
     document.getElementById('lobby-modal')?.classList.add('hidden');
     document.getElementById('gameover-modal')?.classList.add('hidden');
     document.getElementById('settings-modal')?.classList.add('hidden');
+    this._hideModalsByIds(STUDIO_OVERLAY_MODAL_IDS);
     document.getElementById('spectator-bar')?.classList.add('hidden');
     document.getElementById('hud')?.classList.remove('hidden');
     document.getElementById('survivor-strip')?.classList.add('hidden');
@@ -4579,6 +5667,7 @@ class SmashyKartApp {
     }
     this._wasHost = false;
     this._lobbyHostName = '';
+    this._restoreLocalSettings();
     this.sound.clearLobbySounds?.();
     this._hideNukeOverlays();
     this._startAttractDemo();
@@ -4586,6 +5675,7 @@ class SmashyKartApp {
     document.getElementById('lobby-modal')?.classList.add('hidden');
     document.getElementById('gameover-modal')?.classList.add('hidden');
     document.getElementById('settings-modal')?.classList.add('hidden');
+    this._hideModalsByIds(STUDIO_OVERLAY_MODAL_IDS);
     this._refreshAllUiFromSettings();
   }
 
@@ -4635,7 +5725,7 @@ class SmashyKartApp {
       if (!lp || !lp.alive) {
         this._respawnAttractHero();
       } else {
-        const aiCopsOn = this.settings.aiCopsEnabled !== false;
+        const aiCopsOn = this.settings.aiCopsEnabled !== false && !this.settings.civilianOnlyAi;
         if (aiCopsOn) {
           this.sim.wantedStars = Math.max(2, this.sim.wantedStars || 2);
           lp.stars = this.sim.wantedStars;
@@ -4737,7 +5827,7 @@ class SmashyKartApp {
         }
 
         const speedRatio = Math.min(1.3, (lp.speed || 0) / Math.max(20, lp.maxSpeed || 45));
-        const aiCopsActive = (this.sim.settings?.aiCopsEnabled ?? this.settings.aiCopsEnabled) !== false;
+        const aiCopsActive = this._areAiCopsActive();
         const anyHumanCopAlive =
           Boolean(lp.alive && lp.playerRole === 'cop') ||
           this.sim.remotePlayers.some((rp) => rp && rp.alive !== false && rp.playerRole === 'cop');
@@ -4862,8 +5952,39 @@ class SmashyKartApp {
         }
         break;
       }
+      case 'building_damage': {
+        if (ev.destroyed) {
+          this.renderer.spawnDebris(
+            ev.x || 0,
+            (ev.y || 0) + 1.4,
+            ev.z || 0,
+            ev.color || '#64748b',
+            12,
+            18,
+            0.62
+          );
+          this.renderer.spawnSmoke?.(
+            ev.x || 0,
+            (ev.y || 0) + 1.5,
+            ev.z || 0,
+            '#475569',
+            6,
+            1.35
+          );
+        }
+        const localId = this.sim.localPlayer?.id || 'local';
+        if (
+          this.net.roomCode &&
+          this.mode === 'playing_party' &&
+          ev.buildingId &&
+          ev.ownerId === localId
+        ) {
+          this.net.sendBuildingDamage(ev);
+        }
+        break;
+      }
       case 'star_up': {
-        const aiCopsActive = (this.sim.settings?.aiCopsEnabled ?? this.settings.aiCopsEnabled) !== false;
+        const aiCopsActive = this._areAiCopsActive();
         if (!aiCopsActive || this.sim.localPlayer?.playerRole === 'cop') break;
         this._showChaosToast(`⭐ ${ev.stars}★ ${ev.label || 'Backup Inbound'}`);
         break;
@@ -4980,6 +6101,7 @@ class SmashyKartApp {
     document.getElementById('danger-vignette').classList.add('hidden');
     document.getElementById('speed-lines').classList.add('hidden');
     document.getElementById('settings-modal').classList.add('hidden');
+    this._hideModalsByIds(HUD_OVERLAY_MODAL_IDS);
 
     const lp = this.sim.localPlayer;
     const survived = lp?.survivalTime || 0;
@@ -5059,8 +6181,8 @@ class SmashyKartApp {
     const lp = this.sim.localPlayer;
     if (!lp) return;
 
-    // Wanted stars (0 stars lit when AI Police Chase is turned OFF!)
-    const aiCopsActive = this.sim.settings?.aiCopsEnabled !== false;
+    // Wanted stars (0 stars lit when AI Police Chase is turned OFF or Civilian-Only AI is ON!)
+    const aiCopsActive = this._areAiCopsActive();
     const shownStars = aiCopsActive || lp.playerRole === 'cop' ? this.sim.wantedStars : 0;
     const stars = document.querySelectorAll('#wanted-stars .star');
     stars.forEach((el, idx) => el.classList.toggle('active', idx < shownStars));
@@ -5110,10 +6232,9 @@ class SmashyKartApp {
 
     if (useBtn && useIcon && useLabel && useCharges) {
       if (isCopMissileUnit) {
-        const instantReload = Boolean(
-          this.settings.instantCopMissileReload ||
-            (this.mode === 'playing_party' && this.sim.settings?.instantCopMissileReload)
-        );
+        const activeSettings = this.mode === 'playing_party' && this.sim.settings ? this.sim.settings : this.settings;
+        const effCopAb = resolveEffectiveAbilityTuning(activeSettings, 'cop_missile', lp.copVehicleId);
+        const instantReload = Boolean(activeSettings.instantCopMissileReload || (effCopAb.reloadSec ?? 2.0) <= 0.01);
         const cd = instantReload ? 0 : Math.max(0, Number(lp.copMissileCooldown) || 0);
         useBtn.classList.remove('spinning', 'sugar-glow', 'nuke-glow');
         useCharges.classList.add('hidden');
@@ -5697,7 +6818,7 @@ class SmashyKartApp {
         return hits.slice(0, 6);
       };
 
-      let npcTargets = collectVisibleTargets(this.sim.cops, 'cop');
+      let npcTargets = lp?.playerRole === 'cop' ? [] : collectVisibleTargets(this.sim.cops, 'cop');
       if (npcTargets.length === 0) {
         npcTargets = collectVisibleTargets(this.sim.traffic, 'traffic');
       }

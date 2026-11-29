@@ -52,6 +52,25 @@ export function transformLocalOffset(ox, oy, oz, yaw, pitch = 0, roll = 0) {
   };
 }
 
+// Composes hull orientation R_y(hullYaw)*R_x(hullPitch)*R_z(hullRoll) with relative turret rotation R_y(turretYaw - hullYaw)
+// into equivalent (yaw, pitch, roll) Euler angles so turret parts stay flush with the hull slope.
+export function composeHullTurretAngles(hullYaw, hullPitch = 0, hullRoll = 0, turretYaw = hullYaw) {
+  const relYaw = (Number(turretYaw) || 0) - (Number(hullYaw) || 0);
+  if (Math.abs(relYaw) < 1e-6 || (hullPitch === 0 && hullRoll === 0)) {
+    return { yaw: Number(turretYaw) || 0, pitch: hullPitch, roll: hullRoll };
+  }
+  const cr = Math.cos(relYaw);
+  const sr = Math.sin(relYaw);
+  const wX = transformLocalOffset(cr, 0, -sr, hullYaw, hullPitch, hullRoll);
+  const wY = transformLocalOffset(0, 1, 0, hullYaw, hullPitch, hullRoll);
+  const wZ = transformLocalOffset(sr, 0, cr, hullYaw, hullPitch, hullRoll);
+  return {
+    yaw: Math.atan2(wZ.x, wZ.z),
+    pitch: Math.asin(clamp(-wZ.y, -1, 1)),
+    roll: Math.atan2(wX.y, wY.y),
+  };
+}
+
 function part(ox, oy, oz, sx, sy, sz, color, emissive = 0, rx = 0, ry = 0, rz = 0) {
   return { ox, oy, oz, sx, sy, sz, color, emissive, rx, ry, rz };
 }
@@ -184,6 +203,44 @@ function isCopVehicleKey(vehicleId) {
     vehicleId === 'cop_heli' ||
     vehicleId === 'cop_tank'
   );
+}
+
+export function computeVehicleVisualDriftRoll(player, isPovSelf = false) {
+  const rawSteer = player?.steer ?? player?.steerInput ?? 0;
+  const steerVal = Number.isFinite(Number(rawSteer)) ? Number(rawSteer) : 0;
+  return isPovSelf
+    ? clamp(-steerVal * (player?.drifting ? 0.11 : 0.065), -0.13, 0.13)
+    : clamp(-steerVal * (player?.drifting ? 0.2 : 0.11), -0.24, 0.24);
+}
+
+export function getCopWeaponMuzzleLocalOffset(copVehicleId, scale = 1, podSide = 1, isPovSelf = false) {
+  const rawScale =
+    typeof scale === 'number'
+      ? scale
+      : typeof scale === 'string' && scale.trim()
+        ? Number(scale)
+        : NaN;
+  const s = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
+  const side = Number(podSide) < 0 ? -1 : 1;
+
+  switch (copVehicleId) {
+    case 'cop_tank':
+    case 'tank':
+      return isPovSelf
+        ? { x: 0, y: 1.62 * s, z: 4.35 * s, useTurretAngle: true }
+        : { x: 0, y: 1.86 * s, z: 4.45 * s, useTurretAngle: true };
+    case 'cop_heli':
+    case 'heli':
+      return isPovSelf
+        ? { x: 1.05 * side * s, y: 0.62 * s, z: 2.15 * s, useTurretAngle: false }
+        : { x: 1.58 * side * s, y: 0.80 * s, z: 1.85 * s, useTurretAngle: false };
+    case 'cop_cruiser':
+    case 'cruiser':
+    case 'cop_swat':
+    case 'swat':
+    default:
+      return { x: 0, y: 1.1 * s, z: 2.6 * s, useTurretAngle: false };
+  }
 }
 
 function addPovFrontWheels(parts, wheelX, frontZ, tireRadius, tireWidth, wheelSpin, rimColor = '#e2e8f0', steerYaw = 0) {
@@ -462,6 +519,33 @@ function buildPovVehicleParts(vehicleId, pCol, aCol, wheelSpin, opts = {}) {
   return parts;
 }
 
+function buildCopTankPovHullParts(wheelSpin = 0, opts = {}) {
+  const time = Number(opts.time) || 0;
+  const redActive = Math.floor(time * 9.5) % 2 === 0;
+  return [
+    part(-1.34, 0.68, 1.69, 0.66, 0.96, 1.54, '#1c1917'),
+    part(1.34, 0.68, 1.69, 0.66, 0.96, 1.54, '#1c1917'),
+    part(0, 1.06, 1.62, 2.36, 0.72, 1.40, '#4d5d3b'),
+    part(0, 1.24, 1.98, 2.24, 0.36, 0.84, '#5c6f47', 0, 0.18),
+    part(-1.02, 1.32, 1.66, 0.28, 0.16, 1.36, '#0f172a'),
+    part(1.02, 1.32, 1.66, 0.28, 0.16, 1.36, '#0f172a'),
+    part(-1.02, 1.44, 2.22, 0.26, 0.12, 0.18, redActive ? '#ef4444' : '#7f1d1d', redActive ? 1.0 : 0.25),
+    part(1.02, 1.44, 2.22, 0.26, 0.12, 0.18, !redActive ? '#3b82f6' : '#1e3a8a', !redActive ? 1.0 : 0.25),
+    part(-0.82, 1.24, 2.34, 0.36, 0.20, 0.14, '#fef9c3', 0.9),
+    part(0.82, 1.24, 2.34, 0.36, 0.20, 0.14, '#fef9c3', 0.9),
+  ];
+}
+
+function buildCopTankPovBarrelParts() {
+  return [
+    part(0, 1.62, 1.20, 0.58, 0.44, 0.56, '#3f4f30'),
+    part(0, 1.62, 2.27, 0.32, 0.32, 2.70, '#27272a'),
+    part(0, 1.62, 2.35, 0.42, 0.42, 0.56, '#3f4f30'),
+    part(0, 1.62, 3.12, 0.35, 0.35, 0.14, '#facc15', 0.35),
+    part(0, 1.62, 3.59, 0.48, 0.46, 0.32, '#18181b'),
+  ];
+}
+
 export function buildCopPovParts(copVehicleId = 'cop_heli', wheelSpin = 0, opts = {}) {
   const unitId = normalizeCopVehicleId(copVehicleId);
   const parts = [];
@@ -524,24 +608,7 @@ export function buildCopPovParts(copVehicleId = 'cop_heli', wheelSpin = 0, opts 
     }
 
     case 'cop_tank': {
-      // Zero-clipping Tank Gunner / Turret POV (partBackZ >= 0.92 >= 0.90):
-      // Sloped olive/navy armored glacis + long high-velocity tank cannon barrel straight down center-bottom!
-      parts.push(part(-1.34, 0.68, 1.69, 0.66, 0.96, 1.54, '#1c1917'));
-      parts.push(part(1.34, 0.68, 1.69, 0.66, 0.96, 1.54, '#1c1917'));
-      parts.push(part(0, 1.06, 1.62, 2.36, 0.72, 1.40, '#4d5d3b'));
-      parts.push(part(0, 1.24, 1.98, 2.24, 0.36, 0.84, '#5c6f47', 0, 0.18));
-      parts.push(part(-1.02, 1.32, 1.66, 0.28, 0.16, 1.36, '#0f172a'));
-      parts.push(part(1.02, 1.32, 1.66, 0.28, 0.16, 1.36, '#0f172a'));
-      parts.push(part(-1.02, 1.44, 2.22, 0.26, 0.12, 0.18, redActive ? '#ef4444' : '#7f1d1d', redActive ? 1.0 : 0.25));
-      parts.push(part(1.02, 1.44, 2.22, 0.26, 0.12, 0.18, !redActive ? '#3b82f6' : '#1e3a8a', !redActive ? 1.0 : 0.25));
-      parts.push(part(-0.82, 1.24, 2.34, 0.36, 0.20, 0.14, '#fef9c3', 0.9));
-      parts.push(part(0.82, 1.24, 2.34, 0.36, 0.20, 0.14, '#fef9c3', 0.9));
-      // Gun mantlet collar + long high-velocity cannon barrel (z = 0.92..3.75+, y = 1.62) + bore evacuator + muzzle brake!
-      parts.push(part(0, 1.62, 1.20, 0.58, 0.44, 0.56, '#3f4f30'));
-      parts.push(part(0, 1.62, 2.27, 0.32, 0.32, 2.70, '#27272a'));
-      parts.push(part(0, 1.62, 2.35, 0.42, 0.42, 0.56, '#3f4f30'));
-      parts.push(part(0, 1.62, 3.12, 0.35, 0.35, 0.14, '#facc15', 0.35));
-      parts.push(part(0, 1.62, 3.59, 0.48, 0.46, 0.32, '#18181b'));
+      parts.push(...buildCopTankPovHullParts(wheelSpin, opts), ...buildCopTankPovBarrelParts());
       break;
     }
 
@@ -1175,20 +1242,21 @@ export function emitPlayerVisuals(batcher, player, time = 0) {
       (batcher.povFocusId === '__local__' && !player.id && player.isLocal !== false)
   );
 
-  let scale =
-    player.isLocal === false && player.scale
-      ? player.scale
-      : player.scaleMult || player.scale || 1.0;
-  if (player.isLocal !== false) {
-    if (megaTimer > 0) scale *= 2.3;
-    if (shrunkTimer > 0) scale *= 0.52;
+  const hasResolvedScale = Number.isFinite(player.scale) && player.scale > 0;
+  let scale = hasResolvedScale ? player.scale : player.scaleMult || 1.0;
+  if (!hasResolvedScale) {
+    if (megaTimer > 0) scale *= player.megaScaleFactor || 2.3;
+    else if (shrunkTimer > 0 && sugarTimer <= 0) scale *= 0.55;
   }
 
   const steerVal = player.steer ?? player.steerInput ?? 0;
-  const driftRoll = isPovSelf
-    ? clamp(-steerVal * (player.drifting ? 0.11 : 0.065), -0.13, 0.13)
-    : clamp(-steerVal * (player.drifting ? 0.2 : 0.11), -0.24, 0.24);
-  const airPitch = y > 0.25 ? clamp(-vy * 0.024, -0.38, 0.38) : 0;
+  const driftRoll = computeVehicleVisualDriftRoll(player, isPovSelf);
+  const hasPhysPitch = Number.isFinite(player.pitch) && Math.abs(player.pitch) > 1e-4;
+  const airPitch = hasPhysPitch
+    ? clamp(-player.pitch, -0.55, 0.55)
+    : y > 0.25
+      ? clamp(-vy * 0.024, -0.38, 0.38)
+      : 0;
 
   const isStar = starTimer > 0;
   const isSugar = sugarTimer > 0;
@@ -1208,12 +1276,26 @@ export function emitPlayerVisuals(batcher, player, time = 0) {
     const copUnitId = normalizeCopVehicleId(player.copVehicleId);
 
     if (isPovSelf) {
-      const povPitch = copUnitId === 'cop_heli' ? clamp(-vy * 0.012, -0.18, 0.18) : airPitch;
-      const povParts = buildCopPovParts(copUnitId, wheelSpin, {
-        steer: steerVal,
-        time,
-      });
-      emitPartList(batcher, povParts, x, y, z, yaw, povPitch, driftRoll, scale, rainbowPrimary, starEmissive);
+      const povPitch =
+        copUnitId === 'cop_heli'
+          ? hasPhysPitch
+            ? clamp(-player.pitch, -0.24, 0.24)
+            : clamp(-vy * 0.012, -0.18, 0.18)
+          : airPitch;
+      if (copUnitId === 'cop_tank') {
+        const povHullParts = buildCopTankPovHullParts(wheelSpin, { steer: steerVal, time });
+        emitPartList(batcher, povHullParts, x, y, z, yaw, povPitch, driftRoll, scale, rainbowPrimary, starEmissive);
+        const turretYaw = player.turretAngle ?? yaw;
+        const tPose = composeHullTurretAngles(yaw, povPitch, driftRoll, turretYaw);
+        const povBarrelParts = buildCopTankPovBarrelParts();
+        emitPartList(batcher, povBarrelParts, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale, rainbowPrimary, starEmissive);
+      } else {
+        const povParts = buildCopPovParts(copUnitId, wheelSpin, {
+          steer: steerVal,
+          time,
+        });
+        emitPartList(batcher, povParts, x, y, z, yaw, povPitch, driftRoll, scale, rainbowPrimary, starEmissive);
+      }
 
       if (copUnitId === 'cop_heli') {
         const groundSpotY = player.groundY ?? 0.08;
@@ -1229,7 +1311,9 @@ export function emitPlayerVisuals(batcher, player, time = 0) {
       }
     } else if (copUnitId === 'cop_heli') {
       const bobY = y + Math.sin(time * 3.8 + seedOff) * 0.28 * scale;
-      const heliPitch = clamp(speed * 0.0035, 0.04, 0.16) + clamp(-vy * 0.01, -0.16, 0.16);
+      const heliPitch = hasPhysPitch
+        ? clamp(-player.pitch, -0.24, 0.24)
+        : clamp(speed * 0.0035, 0.04, 0.16) + clamp(-vy * 0.01, -0.16, 0.16);
       const hParts = buildCopVehicleParts('cop_heli', wheelSpin, { time });
       emitPartList(batcher, hParts, x, bobY, z, yaw, heliPitch, driftRoll, scale, rainbowPrimary, starEmissive);
 
@@ -1273,11 +1357,12 @@ export function emitPlayerVisuals(batcher, player, time = 0) {
       emitPartList(batcher, hullParts, x, y, z, yaw, airPitch, driftRoll, scale, rainbowPrimary, starEmissive);
 
       const turretYaw = player.turretAngle ?? yaw;
+      const tPose = composeHullTurretAngles(yaw, airPitch, driftRoll, turretYaw);
       const turretParts = buildCopTankTurretParts();
-      emitPartList(batcher, turretParts, x, y, z, turretYaw, airPitch, driftRoll, scale, rainbowPrimary, starEmissive);
+      emitPartList(batcher, turretParts, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale, rainbowPrimary, starEmissive);
 
-      emitPoliceSirenBar(batcher, x, y, z, turretYaw, airPitch, driftRoll, scale, 2.32, 0.42, 1.12, time, seedOff);
-      emitCopFriendCutout(batcher, { avatarId }, x, y, z, turretYaw, airPitch, driftRoll, scale, 2.35, {
+      emitPoliceSirenBar(batcher, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale, 2.32, 0.42, 1.12, time, seedOff);
+      emitCopFriendCutout(batcher, { avatarId }, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale, 2.35, {
         width: 2.32,
         tint: isStar ? rainbowAccent : '#ffffff',
         extraEmissive: starEmissive,
@@ -1898,15 +1983,16 @@ export function emitCopVisuals(batcher, cop, time = 0) {
 
     // Independently rotating turret + long high-velocity cannon barrel!
     const turretYaw = cop.turretAngle ?? yaw;
+    const tPose = composeHullTurretAngles(yaw, pitch, roll, turretYaw);
     const turretParts = [
       part(0, 1.82, -0.15, 1.86, 0.78, 2.15, '#3f4f30'),
       part(0, 2.28, -0.45, 0.78, 0.26, 0.78, '#29351f'),
       part(0, 1.86, 2.15, 0.34, 0.34, 3.15, '#27272a'),
       part(0, 1.86, 3.72, 0.48, 0.48, 0.46, '#18181b'),
     ];
-    emitPartList(batcher, turretParts, x, y, z, turretYaw, pitch, roll, scale);
-    emitPoliceSirenBar(batcher, x, y, z, turretYaw, pitch, roll, scale, 2.32, 0.42, 1.05, time, seedOff);
-    emitCopFriendCutout(batcher, cop, x, y, z, turretYaw, pitch, roll, scale, 2.35);
+    emitPartList(batcher, turretParts, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale);
+    emitPoliceSirenBar(batcher, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale, 2.32, 0.42, 1.05, time, seedOff);
+    emitCopFriendCutout(batcher, cop, x, y, z, tPose.yaw, tPose.pitch, tPose.roll, scale, 2.35);
     return;
   }
 
@@ -2505,3 +2591,408 @@ export function emitProjectileVisuals(batcher, proj, time = 0) {
     }
   }
 }
+
+function parseHexToRgbInts(hexColor, fallback = [96, 165, 250]) {
+  if (typeof hexColor !== 'string') return fallback;
+  let hex = hexColor.trim();
+  if (hex.startsWith('#')) hex = hex.slice(1);
+  if (hex.length === 3) {
+    hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+  }
+  if (hex.length !== 6) return fallback;
+  const num = parseInt(hex, 16);
+  if (Number.isNaN(num)) return fallback;
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function mixHexColor(hexA, hexB, t) {
+  const f = clamp(t, 0, 1);
+  const a = parseHexToRgbInts(hexA, [148, 163, 184]);
+  const b = parseHexToRgbInts(hexB, [30, 41, 59]);
+  const r = Math.round(a[0] + (b[0] - a[0]) * f);
+  const g = Math.round(a[1] + (b[1] - a[1]) * f);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * f);
+  return (
+    '#' +
+    r.toString(16).padStart(2, '0') +
+    g.toString(16).padStart(2, '0') +
+    bl.toString(16).padStart(2, '0')
+  );
+}
+
+function buildingSeededFrac(seed, idx) {
+  let h = ((seed | 0) ^ Math.imul((idx + 1) | 0, 0x9e3779b1)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+function resolveBuildingRenderState(b, buildingStateOrWorld) {
+  if (buildingStateOrWorld && typeof buildingStateOrWorld.getBuildingState === 'function') {
+    const st = buildingStateOrWorld.getBuildingState(b);
+    if (st && typeof st === 'object') {
+      const destroyed = Boolean(st.destroyed);
+      const damageFrac = destroyed ? 1 : clamp(Number(st.damageFrac) || 0, 0, 1);
+      return {
+        hp: Number.isFinite(Number(st.hp)) ? Number(st.hp) : destroyed ? 0 : 100,
+        maxHp: Number.isFinite(Number(st.maxHp)) ? Number(st.maxHp) : 100,
+        damageFrac,
+        destroyed,
+      };
+    }
+  }
+  if (
+    buildingStateOrWorld &&
+    typeof buildingStateOrWorld === 'object' &&
+    ('destroyed' in buildingStateOrWorld ||
+      'damageFrac' in buildingStateOrWorld ||
+      'hp' in buildingStateOrWorld)
+  ) {
+    const maxHp =
+      Number.isFinite(Number(buildingStateOrWorld.maxHp)) && Number(buildingStateOrWorld.maxHp) > 0
+        ? Number(buildingStateOrWorld.maxHp)
+        : 100;
+    const destroyed = Boolean(buildingStateOrWorld.destroyed);
+    let damageFrac = 0;
+    if (destroyed) {
+      damageFrac = 1;
+    } else if (Number.isFinite(Number(buildingStateOrWorld.damageFrac))) {
+      damageFrac = clamp(Number(buildingStateOrWorld.damageFrac), 0, 1);
+    } else if (Number.isFinite(Number(buildingStateOrWorld.hp))) {
+      damageFrac = clamp(1 - Number(buildingStateOrWorld.hp) / maxHp, 0, 1);
+    }
+    return {
+      hp: Number.isFinite(Number(buildingStateOrWorld.hp))
+        ? Number(buildingStateOrWorld.hp)
+        : Math.max(0, maxHp * (1 - damageFrac)),
+      maxHp,
+      damageFrac,
+      destroyed,
+    };
+  }
+  if (b && (typeof b.destroyed === 'boolean' || typeof b.damageFrac === 'number')) {
+    const destroyed = Boolean(b.destroyed);
+    const damageFrac = destroyed ? 1 : clamp(Number(b.damageFrac) || 0, 0, 1);
+    return {
+      hp: destroyed ? 0 : Math.max(0, 100 * (1 - damageFrac)),
+      maxHp: 100,
+      damageFrac,
+      destroyed,
+    };
+  }
+  return { hp: 100, maxHp: 100, damageFrac: 0, destroyed: false };
+}
+
+function computeRotatedBoxHalfY(sx, sy, sz, pitch = 0, roll = 0) {
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  return 0.5 * (
+    Math.abs(sx * sr * cp) +
+    Math.abs(sy * cp * cr) +
+    Math.abs(sz * sp)
+  );
+}
+
+export function emitBuildingVisuals(batcher, b, buildingStateOrWorld = null) {
+  if (!batcher || !b) return;
+  const state = resolveBuildingRenderState(b, buildingStateOrWorld);
+  const seed = Number.isFinite(Number(b.seed)) ? Number(b.seed) : 1337;
+  const bw = Math.max(2, Number(b.w) || 8);
+  const bd = Math.max(2, Number(b.d) || 8);
+  const bh = Math.max(2, Number(b.height) || 8);
+  const bodyColor = b.color || '#60a5fa';
+  const roofColor = b.roofColor || '#1e3a8a';
+  const accentColor = b.accentColor || '#dbeafe';
+
+  // 1. Destroyed state: flat charred foundation + tilted rubble chunks + low embers (all 3D rotated corners in [0.0m, 1.6m])
+  if (state.destroyed) {
+    batcher.addBox(b.x, 0.14, b.z, bw * 0.96, 0.28, bd * 0.96, '#1e293b');
+    batcher.addBox(b.x, 0.34, b.z, bw * 0.72, 0.16, bd * 0.72, '#334155');
+
+    const chunkColorA = mixHexColor(bodyColor, '#334155', 0.65);
+    const chunkColorB = mixHexColor(roofColor, '#475569', 0.65);
+    const rubbleCount = 8;
+    for (let i = 0; i < rubbleCount; i++) {
+      const fx = (buildingSeededFrac(seed, i * 5 + 1) - 0.5) * 0.72;
+      const fz = (buildingSeededFrac(seed, i * 5 + 2) - 0.5) * 0.72;
+      const rx = b.x + fx * bw;
+      const rz = b.z + fz * bd;
+      const sx = clamp(bw * (0.14 + buildingSeededFrac(seed, i * 5 + 3) * 0.16), 0.75, 2.3);
+      const sz = clamp(bd * (0.14 + buildingSeededFrac(seed, i * 5 + 4) * 0.16), 0.75, 2.3);
+      const sy = clamp(0.24 + buildingSeededFrac(seed, i * 5 + 5) * 0.20, 0.24, 0.44);
+      const ry = (buildingSeededFrac(seed, i * 7 + 11) - 0.5) * 2.4;
+      const pitch = clamp((buildingSeededFrac(seed, i * 7 + 12) - 0.5) * 0.36, -0.18, 0.18);
+      const roll = clamp((buildingSeededFrac(seed, i * 7 + 13) - 0.5) * 0.36, -0.18, 0.18);
+      const halfRotY = computeRotatedBoxHalfY(sx, sy, sz, pitch, roll);
+      const boundHalfY = Math.max(halfRotY, sy * 0.5);
+      const rawCy = 0.42 + (i % 3) * 0.18 + sy * 0.35;
+      const cy = clamp(rawCy, boundHalfY + 0.02, 1.50 - boundHalfY);
+      batcher.addBox(rx, cy, rz, sx, sy, sz, i % 2 === 0 ? chunkColorA : chunkColorB, ry, pitch, roll);
+    }
+
+    // 3 low smoldering ember blocks
+    for (let e = 0; e < 3; e++) {
+      const ex = b.x + (buildingSeededFrac(seed, 70 + e * 3) - 0.5) * bw * 0.52;
+      const ez = b.z + (buildingSeededFrac(seed, 71 + e * 3) - 0.5) * bd * 0.52;
+      const esx = 0.65 + (e % 2) * 0.25;
+      const esy = 0.2;
+      const esz = 0.65 + ((e + 1) % 2) * 0.25;
+      const epitch = 0.08;
+      const eroll = -0.08;
+      const eHalfRotY = computeRotatedBoxHalfY(esx, esy, esz, epitch, eroll);
+      const eBoundHalfY = Math.max(eHalfRotY, esy * 0.5);
+      const ecy = clamp(0.38 + (e % 2) * 0.08, eBoundHalfY + 0.02, 1.50 - eBoundHalfY);
+      batcher.addBox(
+        ex,
+        ecy,
+        ez,
+        esx,
+        esy,
+        esz,
+        e === 1 ? '#f97316' : '#ea580c',
+        buildingSeededFrac(seed, 80 + e) * 1.4,
+        epitch,
+        eroll,
+        0.42
+      );
+    }
+    return;
+  }
+
+  // 2. Damaged state: aligns 1:1 with getChunkBuildingSignature (Math.round(damageFrac * 1000) > 0)
+  const damageMilli = Math.round(state.damageFrac * 1000);
+  if (damageMilli > 0) {
+    const dmg = clamp(state.damageFrac, 0.001, 0.99);
+    const heightScale = clamp(1 - dmg * 0.28, 0.65, 0.999);
+    const effH = Math.max(2.0, bh * heightScale);
+    const wallCol = mixHexColor(bodyColor, '#1e293b', clamp(0.04 + dmg * 0.45, 0.04, 0.56));
+    const roofCol = mixHexColor(roofColor, '#0f172a', clamp(0.04 + dmg * 0.42, 0.04, 0.54));
+    const accentCol = mixHexColor(accentColor, '#334155', clamp(0.04 + dmg * 0.38, 0.04, 0.5));
+    const severe = dmg >= 0.5;
+    const tiltSign = seed % 2 === 0 ? 1 : -1;
+    const roofRoll = severe ? tiltSign * (dmg - 0.35) * 0.16 : 0;
+    const roofPitch = severe ? -tiltSign * (dmg - 0.35) * 0.1 : 0;
+
+    if (b.style === 'control_tower') {
+      const shaftH = effH * 0.74;
+      const cabH = effH * 0.18;
+      batcher.addBox(b.x, 2.2, b.z, bw, 4.4, bd, '#94a3b8');
+      batcher.addBox(b.x, shaftH * 0.5, b.z, bw * 0.62, shaftH, bd * 0.62, wallCol);
+      batcher.addBox(b.x, shaftH + 0.35, b.z, bw * 1.12, 0.7, bd * 1.12, '#991b1b', 0, roofPitch, roofRoll);
+      batcher.addBox(
+        b.x,
+        shaftH + 0.7 + cabH * 0.5,
+        b.z,
+        bw * 1.04,
+        cabH,
+        bd * 1.04,
+        dmg >= 0.35 ? '#1e293b' : '#38bdf8',
+        0,
+        roofPitch,
+        roofRoll,
+        dmg >= 0.35 ? 0.12 : 0.35
+      );
+      batcher.addBox(b.x, shaftH + 0.7 + cabH + 0.35, b.z, bw * 1.16, 0.7, bd * 1.16, '#cbd5e1', 0, roofPitch, roofRoll);
+      if (!severe) {
+        const topY = shaftH + 1.05 + cabH;
+        batcher.addBox(b.x, topY + 1.4, b.z, 0.48, 2.8, 0.48, '#64748b');
+      }
+    } else if (b.style === 'hangar') {
+      const wallH = effH * 0.72;
+      batcher.addBox(b.x, wallH * 0.5, b.z, bw, wallH, bd, wallCol);
+      batcher.addBox(b.x, wallH + 0.55, b.z, bw * 0.94, 1.1, bd * 1.02, roofCol, 0, roofPitch, roofRoll);
+      if (!severe) {
+        batcher.addBox(b.x, wallH + 1.45, b.z, bw * 0.72, 0.9, bd * 1.02, roofCol);
+      }
+      batcher.addBox(b.x, wallH + 0.15, b.z, bw + 0.3, 0.28, bd + 0.3, accentCol, 0, 0, 0, 0.2);
+      batcher.addBox(b.x - bw * 0.5 - 0.06, wallH * 0.44, b.z, 0.14, wallH * 0.82, bd * 0.76, '#0f172a');
+    } else if (b.style === 'mesa') {
+      const h1 = effH * 0.48;
+      const h2 = effH * 0.32;
+      const h3 = effH * 0.2;
+      batcher.addBox(b.x, h1 * 0.5, b.z, bw, h1, bd, wallCol);
+      batcher.addBox(b.x, h1 + 0.2, b.z, bw * 1.01, 0.4, bd * 1.01, accentCol);
+      batcher.addBox(b.x, h1 + h2 * 0.5, b.z, bw * 0.78, h2, bd * 0.78, roofCol, 0, roofPitch, roofRoll);
+      if (!severe) {
+        batcher.addBox(b.x, h1 + h2 + h3 * 0.5, b.z, bw * 0.54, h3, bd * 0.54, wallCol);
+      }
+    } else if (b.style === 'house' || b.style === 'cabin' || b.style === 'chalet') {
+      const wallH = effH * 0.68;
+      batcher.addBox(b.x, wallH * 0.5, b.z, bw, wallH, bd, wallCol);
+      const steps = severe ? 2 : 3;
+      const roofH = effH * 0.36;
+      for (let s = 0; s < steps; s++) {
+        const frac = 1.06 - s * 0.26;
+        const sh = roofH / 3;
+        batcher.addBox(b.x, wallH + (s + 0.5) * sh, b.z, bw * frac, sh + 0.05, bd * frac, roofCol, 0, roofPitch, roofRoll);
+      }
+      const winCol = dmg >= 0.35 ? '#1e293b' : '#fef08a';
+      const winEm = dmg >= 0.35 ? 0.05 : 0.25;
+      batcher.addBox(b.x - bw * 0.24, wallH * 0.55, b.z - bd * 0.5 - 0.05, 1.4, 1.3, 0.12, winCol, 0, 0, 0, winEm);
+      batcher.addBox(b.x + bw * 0.24, wallH * 0.55, b.z - bd * 0.5 - 0.05, 1.4, 1.3, 0.12, '#1e293b', 0, 0, 0, 0.05);
+      batcher.addBox(b.x, 1.15, b.z - bd * 0.5 - 0.06, 1.25, 2.1, 0.14, '#451a03');
+      if (!severe) {
+        batcher.addBox(b.x + bw * 0.28, effH + 0.35, b.z + bd * 0.2, 1.05, 1.1, 1.05, '#7f1d1d');
+      }
+    } else {
+      if (b.tiers >= 2 && bh > 16) {
+        const lowerH = effH * 0.68;
+        const upperH = effH - lowerH;
+        batcher.addBox(b.x, lowerH * 0.5, b.z, bw, lowerH, bd, wallCol);
+        batcher.addBox(b.x, lowerH, b.z, bw + 0.5, 0.45, bd + 0.5, accentCol);
+        if (!(b.tiers >= 3 && dmg >= 0.65)) {
+          batcher.addBox(b.x, lowerH + upperH * 0.5, b.z, bw * 0.76, upperH, bd * 0.76, wallCol, 0, roofPitch * 0.5, roofRoll * 0.5);
+          batcher.addBox(b.x, effH + 0.2, b.z, bw * 0.8, 0.42, bd * 0.8, roofCol, 0, roofPitch, roofRoll);
+        }
+        if (!severe) {
+          batcher.addBox(b.x - 1.5, effH + 0.85, b.z + 1.2, 2.1, 1.0, 2.1, '#64748b');
+        }
+      } else {
+        batcher.addBox(b.x, effH * 0.5, b.z, bw, effH, bd, wallCol);
+        batcher.addBox(b.x, effH + 0.22, b.z, bw + 0.45, 0.44, bd + 0.45, roofCol, 0, roofPitch, roofRoll);
+        if (!severe && effH > 10) {
+          batcher.addBox(b.x + 1.6, effH + 0.9, b.z - 1.2, 2.2, 1.0, 1.8, '#64748b');
+        }
+      }
+
+      if (b.hasWindows && effH >= 6) {
+        const maxWinY = b.tiers >= 2 && bh > 16 ? effH * 0.64 : effH - 1.8;
+        for (let wy = 3.2; wy <= maxWinY; wy += 3.2) {
+          const baseLit = (seed + Math.round(wy * 7)) % 5 === 0;
+          const staysLit = baseLit && (dmg < 0.35 || ((seed + Math.round(wy)) % 2 === 0 && dmg < 0.7));
+          const winCol = staysLit ? '#fef08a' : '#0f172a';
+          const winEm = staysLit ? 0.35 : 0.03;
+          batcher.addBox(b.x, wy, b.z - bd * 0.5 - 0.05, bw * 0.78, 1.15, 0.1, winCol, 0, 0, 0, winEm);
+          batcher.addBox(b.x, wy, b.z + bd * 0.5 + 0.05, bw * 0.78, 1.15, 0.1, winCol, 0, 0, 0, winEm);
+          batcher.addBox(b.x - bw * 0.5 - 0.05, wy, b.z, 0.1, 1.15, bd * 0.78, winCol, 0, 0, 0, winEm);
+          batcher.addBox(b.x + bw * 0.5 + 0.05, wy, b.z, 0.1, 1.15, bd * 0.78, winCol, 0, 0, 0, winEm);
+        }
+      }
+    }
+
+    // Scorch & crack bands on damaged walls (at least 1 scar whenever damageMilli > 0, scaling up with damage)
+    const crackCount = dmg >= 0.65 ? 5 : dmg >= 0.45 ? 4 : dmg >= 0.15 ? 3 : dmg >= 0.06 ? 2 : 1;
+    const crackWidthFrac = 0.24 + dmg * 0.16;
+    const crackH = 0.36 + dmg * 0.32;
+    for (let c = 0; c < crackCount; c++) {
+      const cy = clamp(effH * (0.2 + buildingSeededFrac(seed, 30 + c) * 0.58), 1.0, effH - 0.6);
+      const face = c % 4;
+      const crackCol = c % 2 === 0 ? '#0f172a' : '#1e293b';
+      const crackTilt = (buildingSeededFrac(seed, 40 + c) - 0.5) * 0.45;
+      if (face === 0) {
+        batcher.addBox(b.x + (buildingSeededFrac(seed, 50 + c) - 0.5) * bw * 0.45, cy, b.z - bd * 0.5 - 0.08, bw * crackWidthFrac, crackH, 0.14, crackCol, 0, 0, crackTilt);
+      } else if (face === 1) {
+        batcher.addBox(b.x + (buildingSeededFrac(seed, 50 + c) - 0.5) * bw * 0.45, cy, b.z + bd * 0.5 + 0.08, bw * crackWidthFrac, crackH, 0.14, crackCol, 0, 0, crackTilt);
+      } else if (face === 2) {
+        batcher.addBox(b.x - bw * 0.5 - 0.08, cy, b.z + (buildingSeededFrac(seed, 50 + c) - 0.5) * bd * 0.45, 0.14, crackH, bd * crackWidthFrac, crackCol, 0, crackTilt, 0);
+      } else {
+        batcher.addBox(b.x + bw * 0.5 + 0.08, cy, b.z + (buildingSeededFrac(seed, 50 + c) - 0.5) * bd * 0.45, 0.14, crackH, bd * crackWidthFrac, crackCol, 0, crackTilt, 0);
+      }
+    }
+
+    // Smoldering ember cracks & perimeter debris chips for heavier damage
+    if (dmg >= 0.45) {
+      batcher.addBox(b.x, Math.min(effH * 0.42, 3.2), b.z - bd * 0.5 - 0.09, bw * 0.24, 0.28, 0.14, '#ea580c', 0, 0, 0.2, 0.45);
+      batcher.addBox(b.x + bw * 0.5 + 0.09, Math.min(effH * 0.34, 2.6), b.z, 0.14, 0.28, bd * 0.24, '#ea580c', 0, -0.2, 0, 0.45);
+      for (let d = 0; d < 4; d++) {
+        const sideSignX = d % 2 === 0 ? -1 : 1;
+        const sideSignZ = d < 2 ? -1 : 1;
+        const dx = b.x + sideSignX * (bw * 0.5 + 0.55 + buildingSeededFrac(seed, 90 + d) * 0.6);
+        const dz = b.z + sideSignZ * (bd * 0.5 + 0.55 + buildingSeededFrac(seed, 95 + d) * 0.6);
+        batcher.addBox(dx, 0.24, dz, 0.85, 0.32, 0.85, roofCol, buildingSeededFrac(seed, 100 + d) * 1.5, 0.15, -0.15);
+      }
+    }
+    return;
+  }
+
+  // 3. Intact state: preserve exact 5-style emission
+  if (b.style === 'control_tower') {
+    const shaftH = bh * 0.74;
+    const cabH = bh * 0.18;
+    batcher.addBox(b.x, 2.2, b.z, bw, 4.4, bd, '#cbd5e1');
+    batcher.addBox(b.x, shaftH * 0.5, b.z, bw * 0.62, shaftH, bd * 0.62, bodyColor);
+    batcher.addBox(b.x, shaftH + 0.35, b.z, bw * 1.12, 0.7, bd * 1.12, '#dc2626');
+    batcher.addBox(b.x, shaftH + 0.7 + cabH * 0.5, b.z, bw * 1.04, cabH, bd * 1.04, '#38bdf8', 0, 0, 0, 0.45);
+    batcher.addBox(b.x, shaftH + 0.7 + cabH + 0.35, b.z, bw * 1.16, 0.7, bd * 1.16, '#ffffff');
+    const topY = shaftH + 1.05 + cabH;
+    batcher.addBox(b.x, topY + 1.8, b.z, 0.48, 3.6, 0.48, '#94a3b8');
+    batcher.addBox(b.x, topY + 2.6, b.z, 3.6, 0.52, 0.42, '#f8fafc', 0.4, 0, 0, 0.35);
+    batcher.addBox(b.x, topY + 3.9, b.z, 0.75, 0.75, 0.75, '#ef4444', 0, 0, 0, 0.95);
+    return;
+  }
+
+  if (b.style === 'hangar') {
+    const wallH = bh * 0.72;
+    batcher.addBox(b.x, wallH * 0.5, b.z, bw, wallH, bd, bodyColor);
+    batcher.addBox(b.x, wallH + 0.55, b.z, bw * 0.94, 1.1, bd * 1.02, roofColor);
+    batcher.addBox(b.x, wallH + 1.45, b.z, bw * 0.72, 0.9, bd * 1.02, roofColor);
+    batcher.addBox(b.x, wallH + 0.15, b.z, bw + 0.3, 0.28, bd + 0.3, accentColor, 0, 0, 0, 0.55);
+    batcher.addBox(b.x - bw * 0.5 - 0.06, wallH * 0.44, b.z, 0.14, wallH * 0.82, bd * 0.76, '#0f172a');
+    return;
+  }
+
+  if (b.style === 'mesa') {
+    const h1 = bh * 0.48;
+    const h2 = bh * 0.32;
+    const h3 = bh * 0.2;
+    batcher.addBox(b.x, h1 * 0.5, b.z, bw, h1, bd, bodyColor);
+    batcher.addBox(b.x, h1 + 0.2, b.z, bw * 1.01, 0.4, bd * 1.01, accentColor);
+    batcher.addBox(b.x, h1 + h2 * 0.5, b.z, bw * 0.78, h2, bd * 0.78, roofColor);
+    batcher.addBox(b.x, h1 + h2 + h3 * 0.5, b.z, bw * 0.54, h3, bd * 0.54, bodyColor);
+    return;
+  }
+
+  if (b.style === 'house' || b.style === 'cabin' || b.style === 'chalet') {
+    const wallH = bh * 0.68;
+    batcher.addBox(b.x, wallH * 0.5, b.z, bw, wallH, bd, bodyColor);
+    const steps = 3;
+    const roofH = bh * 0.36;
+    for (let s = 0; s < steps; s++) {
+      const frac = 1.06 - s * 0.26;
+      const sh = roofH / steps;
+      batcher.addBox(b.x, wallH + (s + 0.5) * sh, b.z, bw * frac, sh + 0.05, bd * frac, roofColor);
+    }
+    batcher.addBox(b.x - bw * 0.24, wallH * 0.55, b.z - bd * 0.5 - 0.05, 1.4, 1.3, 0.12, '#fef08a', 0, 0, 0, 0.45);
+    batcher.addBox(b.x + bw * 0.24, wallH * 0.55, b.z - bd * 0.5 - 0.05, 1.4, 1.3, 0.12, '#fef08a', 0, 0, 0, 0.45);
+    batcher.addBox(b.x, 1.15, b.z - bd * 0.5 - 0.06, 1.25, 2.1, 0.14, '#78350f');
+    batcher.addBox(b.x + bw * 0.28, bh + 0.45, b.z + bd * 0.2, 1.05, 1.4, 1.05, '#7f1d1d');
+    return;
+  }
+
+  if (b.tiers >= 2 && bh > 16) {
+    const lowerH = bh * 0.68;
+    const upperH = bh - lowerH;
+    batcher.addBox(b.x, lowerH * 0.5, b.z, bw, lowerH, bd, bodyColor);
+    batcher.addBox(b.x, lowerH, b.z, bw + 0.5, 0.45, bd + 0.5, accentColor);
+    batcher.addBox(b.x, lowerH + upperH * 0.5, b.z, bw * 0.76, upperH, bd * 0.76, bodyColor);
+    batcher.addBox(b.x, bh + 0.22, b.z, bw * 0.8, 0.45, bd * 0.8, roofColor);
+    batcher.addBox(b.x - 1.5, bh + 0.9, b.z + 1.2, 2.1, 1.1, 2.1, '#94a3b8');
+    if (b.tiers >= 3) {
+      batcher.addBox(b.x, bh + 2.4, b.z, 0.45, 3.8, 0.45, '#e2e8f0');
+      batcher.addBox(b.x, bh + 4.4, b.z, 0.65, 0.65, 0.65, '#ef4444', 0, 0, 0, 0.9);
+    }
+  } else {
+    batcher.addBox(b.x, bh * 0.5, b.z, bw, bh, bd, bodyColor);
+    batcher.addBox(b.x, bh + 0.24, b.z, bw + 0.45, 0.48, bd + 0.45, roofColor);
+    if (bh > 10) {
+      batcher.addBox(b.x + 1.6, bh + 0.95, b.z - 1.2, 2.2, 1.1, 1.8, '#94a3b8');
+    }
+  }
+
+  if (b.hasWindows && bh >= 6) {
+    const maxWinY = b.tiers >= 2 && bh > 16 ? bh * 0.64 : bh - 1.8;
+    for (let wy = 3.2; wy <= maxWinY; wy += 3.2) {
+      const lit = (seed + Math.round(wy * 7)) % 5 === 0;
+      const winCol = lit ? '#fef08a' : '#1e293b';
+      const winEm = lit ? 0.5 : 0.05;
+      batcher.addBox(b.x, wy, b.z - bd * 0.5 - 0.05, bw * 0.78, 1.25, 0.1, winCol, 0, 0, 0, winEm);
+      batcher.addBox(b.x, wy, b.z + bd * 0.5 + 0.05, bw * 0.78, 1.25, 0.1, winCol, 0, 0, 0, winEm);
+      batcher.addBox(b.x - bw * 0.5 - 0.05, wy, b.z, 0.1, 1.25, bd * 0.78, winCol, 0, 0, 0, winEm);
+      batcher.addBox(b.x + bw * 0.5 + 0.05, wy, b.z, 0.1, 1.25, bd * 0.78, winCol, 0, 0, 0, winEm);
+    }
+  }
+}
+
