@@ -518,6 +518,8 @@ const TOP_SETTINGS_BOOL_KEYS = new Set([
   'destructibleBuildingsEnabled',
   'nukeKillDoubleOdds',
   'instantCopMissileReload',
+  'allowOpenSpectatorVoice',
+  'allowCarStereo',
 ]);
 const TOP_SETTINGS_COPY_KEYS = new Set([
   'biome',
@@ -529,6 +531,8 @@ const TOP_SETTINGS_COPY_KEYS = new Set([
   'sugarBoxRate',
   'gravityMult',
   'worldSeed',
+  'voiceMode',
+  'voiceProximityMeters',
 ]);
 const LOBBY_RULES_BOOL_KEYS = new Set([
   'lockStats',
@@ -545,7 +549,20 @@ const CLOUD_PEER_ALLOWED_TYPES = new Set([
   'pvp_bump',
   'building_damage',
   'horn_event',
+  'rtc_signal',
+  'voice_state',
 ]);
+const VALID_RTC_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'ice_batch', 'track_map']);
+const VALID_SDP_TYPES = new Set(['offer', 'answer', 'pranswer', 'rollback']);
+const VALID_TRACK_MAP_KEYS = [
+  'micStreamId',
+  'stereoStreamId',
+  'micTrackId',
+  'stereoTrackId',
+  'micMid',
+  'stereoMid',
+];
+const MAX_RTC_SIGNAL_BYTES = 32768;
 
 function isPlainObject(val) {
   if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
@@ -776,6 +793,125 @@ function sanitizeAbilityEventPayload(raw) {
     return null;
   }
   return clamped;
+}
+
+function sanitizeTrackMap(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const key of VALID_TRACK_MAP_KEYS) {
+    if (POISON_KEYS.has(key) || !Object.hasOwn(raw, key)) continue;
+    const val = raw[key];
+    if (typeof val === 'string') {
+      const trimmed = val.trim().slice(0, 128);
+      if (trimmed.length > 0) {
+        out[key] = trimmed;
+        count++;
+      }
+    }
+  }
+  return count > 0 ? out : null;
+}
+
+function sanitizeSdpPayload(raw, signalType = null) {
+  if (!isPlainObject(raw)) return null;
+  const type = typeof raw.type === 'string' ? raw.type.trim() : '';
+  if (!VALID_SDP_TYPES.has(type)) return null;
+  if (signalType === 'offer' && type !== 'offer') return null;
+  if (signalType === 'answer' && type !== 'answer' && type !== 'pranswer') return null;
+  if (typeof raw.sdp !== 'string' || raw.sdp.length === 0 || raw.sdp.length > 24576) return null;
+  return { type, sdp: raw.sdp };
+}
+
+function sanitizeIceCandidateInit(raw) {
+  if (raw === null) return null;
+  if (!isPlainObject(raw) || typeof raw.candidate !== 'string') return undefined;
+  if (raw.candidate.length > 2048) return undefined;
+  const out = { candidate: raw.candidate };
+  if (typeof raw.sdpMid === 'string') {
+    out.sdpMid = raw.sdpMid.slice(0, 64);
+  } else if (raw.sdpMid === null) {
+    out.sdpMid = null;
+  }
+  if (raw.sdpMLineIndex !== undefined && raw.sdpMLineIndex !== null) {
+    const idx = finiteOr(raw.sdpMLineIndex, null);
+    if (idx === null || !Number.isInteger(idx) || idx < 0 || idx > 64) {
+      return undefined;
+    }
+    out.sdpMLineIndex = idx;
+  } else if (raw.sdpMLineIndex === null) {
+    out.sdpMLineIndex = null;
+  }
+  if (typeof raw.usernameFragment === 'string') {
+    out.usernameFragment = raw.usernameFragment.slice(0, 128);
+  } else if (raw.usernameFragment === null) {
+    out.usernameFragment = null;
+  }
+  return out;
+}
+
+function sanitizeRtcSignalPayload(raw) {
+  if (!isPlainObject(raw)) return null;
+  const signalType = typeof raw.signalType === 'string' ? raw.signalType : '';
+  if (!VALID_RTC_SIGNAL_TYPES.has(signalType)) return null;
+  const out = { signalType };
+  if (signalType === 'offer' || signalType === 'answer') {
+    const cleanSdp = sanitizeSdpPayload(raw.sdp, signalType);
+    if (!cleanSdp) return null;
+    out.sdp = cleanSdp;
+    if (raw.trackMap !== undefined) {
+      const tm = sanitizeTrackMap(raw.trackMap);
+      if (tm) out.trackMap = tm;
+    }
+  } else if (signalType === 'ice') {
+    const cand = sanitizeIceCandidateInit(raw.candidate);
+    if (cand === undefined) return null;
+    out.candidate = cand;
+  } else if (signalType === 'ice_batch') {
+    if (!Array.isArray(raw.candidates) || raw.candidates.length === 0) return null;
+    const cleanList = [];
+    const maxInspect = Math.min(raw.candidates.length, 256);
+    for (let i = 0; i < maxInspect && cleanList.length < 64; i++) {
+      const cand = sanitizeIceCandidateInit(raw.candidates[i]);
+      if (cand !== undefined) cleanList.push(cand);
+    }
+    if (cleanList.length === 0) return null;
+    out.candidates = cleanList;
+  } else if (signalType === 'track_map') {
+    const tm = sanitizeTrackMap(raw.trackMap);
+    if (!tm) return null;
+    out.trackMap = tm;
+  }
+  try {
+    if (textEncoder.encode(JSON.stringify(out)).length > MAX_RTC_SIGNAL_BYTES) return null;
+  } catch {
+    return null;
+  }
+  return out;
+}
+
+function sanitizeVoiceStatePayload(raw) {
+  if (!isPlainObject(raw)) {
+    return {
+      joined: false,
+      micMuted: true,
+      speaking: false,
+      carStereoActive: false,
+      trackMap: null,
+    };
+  }
+  const joined = parseStrictBool(raw.joined) === true;
+  const micMuted = parseStrictBool(raw.micMuted) === true;
+  const speaking = joined ? parseStrictBool(raw.speaking) === true : false;
+  const carStereoActive = parseStrictBool(raw.carStereoActive) === true;
+  const trackMap = sanitizeTrackMap(raw.trackMap);
+  return {
+    joined,
+    micMuted,
+    speaking,
+    carStereoActive,
+    trackMap,
+  };
 }
 
 function sanitizeBuildingDamageEntry(raw) {
@@ -1193,6 +1329,10 @@ export class MultiplayerClient {
     this._recentNukeTargets = new Map(); // playerId -> { x, z, at }
     this._lastLocalPos = null;
     this.listeners = new Map();
+    this.voicePeerStates = new Map();
+    this.onRtcSignal = typeof options.onRtcSignal === 'function' ? options.onRtcSignal : null;
+    this.onVoiceState = typeof options.onVoiceState === 'function' ? options.onVoiceState : null;
+    this._registeredHandlers = new Map();
     this._sendQueue = [];
     this._shouldReconnect = false;
     this._reconnectAttempts = 0;
@@ -1218,6 +1358,7 @@ export class MultiplayerClient {
     this._reconnectingCloud = false;
 
     for (const [key, val] of Object.entries(options)) {
+      if (key === 'onRtcSignal' || key === 'onVoiceState') continue;
       if (key.startsWith('on') && typeof val === 'function') {
         const evtName = key.slice(2, 3).toLowerCase() + key.slice(3);
         this.on(evtName, val);
@@ -1234,6 +1375,32 @@ export class MultiplayerClient {
 
   off(event, handler) {
     this.listeners.get(event)?.delete(handler);
+  }
+
+  setHandlers(handlers = {}) {
+    if (!isPlainObject(handlers)) return;
+    if (Object.hasOwn(handlers, 'onRtcSignal')) {
+      this.onRtcSignal = typeof handlers.onRtcSignal === 'function' ? handlers.onRtcSignal : null;
+    }
+    if (Object.hasOwn(handlers, 'onVoiceState')) {
+      this.onVoiceState = typeof handlers.onVoiceState === 'function' ? handlers.onVoiceState : null;
+    }
+    for (const [key, val] of Object.entries(handlers)) {
+      if (key === 'onRtcSignal' || key === 'onVoiceState') continue;
+      if (!key.startsWith('on') || key.length <= 2) continue;
+      const evtName = key
+        .slice(2)
+        .replace(/([A-Z])/g, (m, c, idx) => (idx ? '_' : '') + c.toLowerCase());
+      const prev = this._registeredHandlers.get(evtName);
+      if (prev) {
+        this.off(evtName, prev);
+        this._registeredHandlers.delete(evtName);
+      }
+      if (typeof val === 'function') {
+        this.on(evtName, val);
+        this._registeredHandlers.set(evtName, val);
+      }
+    }
   }
 
   _emit(event, payload) {
@@ -1567,6 +1734,7 @@ export class MultiplayerClient {
     this.remoteSnapshots.clear();
     this._matchRoster.clear();
     this._remoteAirborneState.clear();
+    this.voicePeerStates.clear();
     this.roomCode = null;
     this.roomState = null;
     if (this.mqtt) {
@@ -1646,6 +1814,12 @@ export class MultiplayerClient {
       (packet?.msg?.type === 'room_settings_updated' || packet?.msg?.type === 'room_state')
     ) {
       coalesceKey = `h2c:${packet.msg.type}`;
+    } else if (
+      Array.isArray(this.mqtt._txQueue) &&
+      packet?.env === 'peer' &&
+      packet?.msg?.type === 'voice_state'
+    ) {
+      coalesceKey = 'peer:voice_state';
     }
     if (coalesceKey) {
       this.mqtt.publish(this._roomTopic(code), packet, 0, coalesceKey);
@@ -1702,6 +1876,7 @@ export class MultiplayerClient {
         avatarId: allowPhoto ? member.profile.avatarId || `net_${id}` : 'default_hero',
         avatarDataUrl: allowPhoto && includeAvatars ? member.profile.avatarDataUrl || null : null,
         ready: Boolean(member.profile.ready),
+        voiceState: member.voiceState || null,
       });
     }
     return {
@@ -2793,12 +2968,26 @@ export class MultiplayerClient {
         const targetId = String(obj.targetId || '');
         if (!targetId || targetId === this.playerId) return;
         if (this._cloudHostRoom.members.has(targetId)) {
+          const kickedMember = this._cloudHostRoom.members.get(targetId);
+          const hadVoice = Boolean(kickedMember?.voiceState);
           this._cloudHostRoom.members.delete(targetId);
           this._broadcastCloudFromHost(
             this._cloudHostRoom,
             { type: 'kicked', message: 'Removed from lobby by Lobby Manager.' },
             targetId
           );
+          if (hadVoice) {
+            this._broadcastCloudFromHost(this._cloudHostRoom, {
+              type: 'voice_state',
+              playerId: targetId,
+              joined: false,
+              micMuted: true,
+              speaking: false,
+              carStereoActive: false,
+              trackMap: null,
+              left: true,
+            });
+          }
           this._broadcastCloudFromHost(this._cloudHostRoom, this._serializeCloudRoom(this._cloudHostRoom));
         }
         break;
@@ -3187,6 +3376,45 @@ export class MultiplayerClient {
         break;
       }
 
+      case 'rtc_signal': {
+        if (!this.roomCode) return;
+        const targetId = typeof obj.targetId === 'string' ? obj.targetId.trim().slice(0, 64) : '';
+        if (!targetId || targetId === String(this.playerId)) return;
+        const clean = sanitizeRtcSignalPayload(obj);
+        if (!clean) return;
+        this._publishCloud(this.roomCode, {
+          env: 'peer',
+          from: this.playerId,
+          targetId,
+          msg: {
+            type: 'rtc_signal',
+            fromId: this.playerId,
+            targetId,
+            ...clean,
+          },
+        });
+        break;
+      }
+
+      case 'voice_state': {
+        if (!this.roomCode) return;
+        const clean = sanitizeVoiceStatePayload(obj);
+        if (this.isHost && this._cloudHostRoom) {
+          const me = this._cloudHostRoom.members.get(this.playerId);
+          if (me) me.voiceState = clean;
+        }
+        this._publishCloud(this.roomCode, {
+          env: 'peer',
+          from: this.playerId,
+          msg: {
+            type: 'voice_state',
+            playerId: this.playerId,
+            ...clean,
+          },
+        });
+        break;
+      }
+
       default:
         break;
     }
@@ -3324,6 +3552,22 @@ export class MultiplayerClient {
       } else if (peerMsg.type === 'horn_event') {
         if (this._isParticipantEliminated(packet.from)) return;
         peerMsg.playerId = packet.from;
+      } else if (peerMsg.type === 'rtc_signal') {
+        const targetId =
+          typeof peerMsg.targetId === 'string'
+            ? peerMsg.targetId.trim()
+            : typeof packet.targetId === 'string'
+              ? packet.targetId.trim()
+              : '';
+        if (!targetId || targetId !== String(this.playerId)) return;
+        peerMsg.fromId = packet.from;
+        peerMsg.targetId = targetId;
+      } else if (peerMsg.type === 'voice_state') {
+        peerMsg.playerId = packet.from;
+        if (this.isHost && this._cloudHostRoom) {
+          const member = this._cloudHostRoom.members.get(packet.from);
+          if (member) member.voiceState = sanitizeVoiceStatePayload(peerMsg);
+        }
       }
 
       this._handleServerMessage(peerMsg);
@@ -3426,7 +3670,7 @@ export class MultiplayerClient {
             avatarDataUrl: prof.avatarDataUrl,
           });
         }
-        room.members.set(fromId, { id: fromId, profile: prof });
+        room.members.set(fromId, { id: fromId, profile: prof, voiceState: null });
         // Send each existing member's avatar individually (<30KB per packet) to the new joiner
         for (const [eid, em] of room.members.entries()) {
           if (eid !== fromId && em.profile.avatarDataUrl) {
@@ -3443,6 +3687,7 @@ export class MultiplayerClient {
           }
         }
         const serialized = this._serializeCloudRoom(room);
+        this._broadcastCloudFromHost(room, serialized);
         this._broadcastCloudFromHost(
           room,
           {
@@ -3451,11 +3696,10 @@ export class MultiplayerClient {
             roomCode: room.code,
             playerId: fromId,
             isHost: false,
-            room: serialized,
+            room: this._serializeCloudRoom(room),
           },
           fromId
         );
-        this._broadcastCloudFromHost(room, serialized);
         if (
           room.settings?.lobbyRules?.shareHostSounds !== false &&
           room.hostSounds &&
@@ -3500,9 +3744,23 @@ export class MultiplayerClient {
           this._broadcastCloudFromHost(room, this._serializeCloudRoom(room));
         }
       } else if (cmd.type === 'leave_room') {
+        const leavingMember = room.members.get(fromId);
+        const hadVoice = Boolean(leavingMember?.voiceState);
         room.members.delete(fromId);
         if (room.match && !room.match.finished) {
           this._handleCloudEliminationOnHost(room, fromId, { reason: 'disconnected', survivalTime: 0 });
+        }
+        if (hadVoice) {
+          this._broadcastCloudFromHost(room, {
+            type: 'voice_state',
+            playerId: fromId,
+            joined: false,
+            micMuted: true,
+            speaking: false,
+            carStereoActive: false,
+            trackMap: null,
+            left: true,
+          });
         }
         this._broadcastCloudFromHost(room, this._serializeCloudRoom(room));
       } else if (cmd.type === 'player_eliminated') {
@@ -3544,7 +3802,40 @@ export class MultiplayerClient {
         this._eliminatedIds.clear();
         this._remoteAirborneState.clear();
         this._recentNukeTargets?.clear();
+        this.voicePeerStates.clear();
         this._emit('kicked', msg);
+        break;
+      }
+
+      case 'room_left': {
+        this.roomCode = null;
+        this.roomState = null;
+        this.isHost = false;
+        this._matchLiveStartAt = 0;
+        this.remoteSnapshots.clear();
+        this._matchRoster.clear();
+        this._eliminatedIds.clear();
+        this._remoteAirborneState.clear();
+        this._recentNukeTargets?.clear();
+        this.voicePeerStates.clear();
+        this._emit('room_left', msg);
+        break;
+      }
+
+      case 'player_left':
+      case 'player_kicked': {
+        const pid = typeof msg.playerId === 'string'
+          ? msg.playerId.trim()
+          : typeof msg.targetId === 'string'
+            ? msg.targetId.trim()
+            : typeof msg.id === 'string'
+              ? msg.id.trim()
+              : '';
+        if (pid) {
+          this.voicePeerStates.delete(pid);
+          this.remoteSnapshots.delete(pid);
+        }
+        this._emit(msg.type, msg);
         break;
       }
 
@@ -3558,6 +3849,7 @@ export class MultiplayerClient {
         this._eliminatedIds.clear();
         this._remoteAirborneState.clear();
         this._recentNukeTargets?.clear();
+        this.voicePeerStates.clear();
         if (msg.room) {
           if (isPlainObject(msg.room.settings)) {
             msg.room.settings = sanitizeCloudRoomSettings(createDefaultRoomSettings(), msg.room.settings);
@@ -3566,6 +3858,11 @@ export class MultiplayerClient {
           }
           if (msg.room.players) {
             msg.room.players = this._hydrateCloudAvatars(msg.room.players, msg.room.settings);
+            for (const p of msg.room.players) {
+              if (p?.id && p.id !== this.playerId && isPlainObject(p.voiceState)) {
+                this.voicePeerStates.set(p.id, { playerId: p.id, ...sanitizeVoiceStatePayload(p.voiceState) });
+              }
+            }
           }
           this.roomState = msg.room;
         }
@@ -3603,6 +3900,16 @@ export class MultiplayerClient {
         const activeIds = new Set((msg.players || []).map((p) => p.id));
         for (const id of this.remoteSnapshots.keys()) {
           if (!activeIds.has(id)) this.remoteSnapshots.delete(id);
+        }
+        for (const id of this.voicePeerStates.keys()) {
+          if (!activeIds.has(id)) this.voicePeerStates.delete(id);
+        }
+        if (Array.isArray(msg.players)) {
+          for (const p of msg.players) {
+            if (p?.id && p.id !== this.playerId && isPlainObject(p.voiceState)) {
+              this.voicePeerStates.set(p.id, { playerId: p.id, ...sanitizeVoiceStatePayload(p.voiceState) });
+            }
+          }
         }
 
         this._emit('room_state', msg);
@@ -3808,6 +4115,54 @@ export class MultiplayerClient {
           x: finiteOr(msg.x, 0),
           z: finiteOr(msg.z, 0),
         });
+        break;
+      }
+
+      case 'rtc_signal': {
+        const fromId = typeof msg.fromId === 'string' ? msg.fromId.trim() : '';
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId.trim() : '';
+        if (!fromId || fromId === String(this.playerId)) break;
+        if (!targetId || targetId !== String(this.playerId)) break;
+        const clean = sanitizeRtcSignalPayload(msg);
+        if (!clean) break;
+        const payload = {
+          type: 'rtc_signal',
+          fromId,
+          targetId,
+          ...clean,
+        };
+        this._emit('rtc_signal', payload);
+        if (typeof this.onRtcSignal === 'function') {
+          try {
+            this.onRtcSignal(payload);
+          } catch (err) {
+            console.error('[MultiplayerClient] onRtcSignal error:', err);
+          }
+        }
+        break;
+      }
+
+      case 'voice_state': {
+        const pid = typeof msg.playerId === 'string' ? msg.playerId.trim() : '';
+        if (!pid || pid === String(this.playerId)) break;
+        const clean = sanitizeVoiceStatePayload(msg);
+        const left = parseStrictBool(msg.left) === true;
+        const payload = left
+          ? { type: 'voice_state', playerId: pid, ...clean, left: true }
+          : { type: 'voice_state', playerId: pid, ...clean };
+        if (left) {
+          this.voicePeerStates.delete(pid);
+        } else {
+          this.voicePeerStates.set(pid, { playerId: pid, ...clean });
+        }
+        this._emit('voice_state', payload);
+        if (typeof this.onVoiceState === 'function') {
+          try {
+            this.onVoiceState(payload);
+          } catch (err) {
+            console.error('[MultiplayerClient] onVoiceState error:', err);
+          }
+        }
         break;
       }
 
@@ -4115,7 +4470,7 @@ export class MultiplayerClient {
         hostId: this.playerId,
         state: 'lobby',
         settings: sanitizeCloudRoomSettings(createDefaultRoomSettings(), settings),
-        members: new Map([[this.playerId, { id: this.playerId, profile: cleanProfile }]]),
+        members: new Map([[this.playerId, { id: this.playerId, profile: cleanProfile, voiceState: null }]]),
         hostSounds: new Map(), // slot -> { slot, dataUrl, label }
         match: null,
       };
@@ -4158,6 +4513,7 @@ export class MultiplayerClient {
       this._cloudHostRoom = null;
       this.isHost = false;
       this.roomCode = null;
+      this.voicePeerStates.clear();
       this._lastCloudCode = cleanCode;
 
       // Keep the initial join handshake tiny (<400B) so public WSS relays NEVER drop it;
@@ -4257,6 +4613,7 @@ export class MultiplayerClient {
     this.remoteSnapshots.clear();
     this._matchRoster.clear();
     this._remoteAirborneState.clear();
+    this.voicePeerStates.clear();
     this._sendRaw({ type: 'leave_room' });
   }
 
@@ -4386,6 +4743,41 @@ export class MultiplayerClient {
       x: finiteOr(payload?.x, 0),
       z: finiteOr(payload?.z, 0),
     });
+  }
+
+  sendRtcSignal({ targetId, signalType, sdp, candidate, candidates, trackMap } = {}) {
+    if (!this.roomCode) return false;
+    const cleanTarget = typeof targetId === 'string' ? targetId.trim().slice(0, 64) : '';
+    if (!cleanTarget || cleanTarget === String(this.playerId)) return false;
+    const clean = sanitizeRtcSignalPayload({ signalType, sdp, candidate, candidates, trackMap });
+    if (!clean) return false;
+    this._sendRaw({
+      type: 'rtc_signal',
+      targetId: cleanTarget,
+      ...clean,
+    });
+    return true;
+  }
+
+  sendVoiceState({ joined, micMuted, speaking, carStereoActive, trackMap } = {}) {
+    if (!this.roomCode) return false;
+    const clean = sanitizeVoiceStatePayload({ joined, micMuted, speaking, carStereoActive, trackMap });
+    this._sendRaw({
+      type: 'voice_state',
+      ...clean,
+    });
+    return true;
+  }
+
+  getVoicePeerStates() {
+    const out = {};
+    for (const [pid, st] of this.voicePeerStates.entries()) {
+      out[pid] = {
+        ...st,
+        trackMap: st.trackMap ? { ...st.trackMap } : null,
+      };
+    }
+    return out;
   }
 
   sendPlayerEliminated(reason, killerName = null, survivalTime = 0, score = 0, copsWrecked = 0, killerId = null) {
