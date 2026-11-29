@@ -31,7 +31,14 @@ import { World } from '../public/js/world.js';
 import { buildVehicleParts, getCopWeaponMuzzleLocalOffset, transformLocalOffset } from '../public/js/models.js';
 import { Renderer3D, POV_CAMERA_RIGS } from '../public/js/renderer3d.js';
 import { AbilitySystem, NUKE_COUNTDOWN_SEC, COP_MISSILE_SPEED, RPG_ROCKET_SPEED } from '../public/js/abilities.js';
-import { SoundManager, SOUND_SLOTS } from '../public/js/audio.js';
+import { SoundManager, SOUND_SLOTS, validateAudioPcmPeak, MEDIA_FILE_ACCEPT } from '../public/js/audio.js';
+import {
+  VoiceAndStereoManager,
+  computeProximityAudio,
+  resolvePeerAudioPermissions,
+  shouldInitiateWebRtcOffer,
+  DEFAULT_ICE_SERVERS,
+} from '../public/js/voice.js';
 import { Simulation } from '../public/js/physics_ai.js';
 import { renderQrCodeSvg, generateQrMatrix, MultiplayerClient } from '../public/js/multiplayer.js';
 import { startServer } from '../server.mjs';
@@ -190,6 +197,16 @@ function connectTestWs(port) {
       },
     };
   });
+}
+
+async function expectNoWsMsg(client, pred, timeoutMs = 150, label = "unexpected WS message") {
+  let got = null;
+  try {
+    got = await client.waitFor(pred, timeoutMs);
+  } catch {
+    return;
+  }
+  throw new Error(`Received ${label}: ${JSON.stringify(got)}`);
 }
 
 async function runAllChecks() {
@@ -1426,6 +1443,59 @@ async function runAllChecks() {
   assert.equal(cloudHost._cloudHostRoom.hostSounds.get('nuke')?.label, 'Cloud Nuke Voice', 'Cloud host must cache nuke sound slot');
   assert.equal(cloudNukeSoundEvt?.slot, 'nuke', 'Cloud client must accept and emit sound_sync for nuke slot');
 
+  console.log('4c. Checking VoiceAndStereoManager, computeProximityAudio, resolvePeerAudioPermissions, validateAudioPcmPeak, & MEDIA_FILE_ACCEPT...');
+  assert.ok(typeof MEDIA_FILE_ACCEPT === 'string' && MEDIA_FILE_ACCEPT.includes('audio/*') && MEDIA_FILE_ACCEPT.includes('video/*'));
+  for (const ext of ['.mov', '.mp4', '.m4v', '.webm']) {
+    assert.ok(MEDIA_FILE_ACCEPT.includes(ext), `MEDIA_FILE_ACCEPT must include ${ext}`);
+  }
+  assert.equal(validateAudioPcmPeak(new Float32Array(64)), false, 'Silent PCM buffer must fail peak check');
+  assert.equal(validateAudioPcmPeak([]), false, 'Empty PCM buffer must fail peak check');
+  assert.equal(validateAudioPcmPeak(new Float32Array([0, 0.05, -0.02])), true, 'Audible PCM buffer must pass peak check');
+
+  assert.ok(Array.isArray(DEFAULT_ICE_SERVERS) && DEFAULT_ICE_SERVERS.length >= 1, 'DEFAULT_ICE_SERVERS must include public STUN');
+  assert.equal(shouldInitiateWebRtcOffer('a_peer', 'b_peer'), true);
+  assert.equal(shouldInitiateWebRtcOffer('b_peer', 'a_peer'), false);
+
+  const proxClose = computeProximityAudio({ listenerPos: { x: 0, y: 0, z: 0 }, sourcePos: { x: 3, y: 0, z: 0 }, camRightX: 1, camRightZ: 0, maxDistanceMeters: 60 });
+  assert.equal(proxClose.gain, 1, 'Inside 5m proximity must have full gain 1.0');
+  assert.ok(Math.abs(proxClose.pan - 1) < 1e-6, 'Source directly on camRight must pan +1');
+  const proxLeft = computeProximityAudio({ listenerPos: { x: 0, y: 0, z: 0 }, sourcePos: { x: -25, y: 0, z: 0 }, camRightX: 1, camRightZ: 0, maxDistanceMeters: 60 });
+  assert.ok(proxLeft.gain > 0 && proxLeft.gain < 1, 'Mid-distance proximity must smoothly attenuate');
+  assert.ok(Math.abs(proxLeft.pan - (-1)) < 1e-6, 'Source directly left of camRight must pan -1');
+  const proxFar = computeProximityAudio({ listenerPos: { x: 0, y: 0, z: 0 }, sourcePos: { x: 60, y: 0, z: 0 }, maxDistanceMeters: 60 });
+  assert.equal(proxFar.gain, 0, 'At maxDistanceMeters proximity gain must drop to 0');
+  const proxMax200 = computeProximityAudio({ listenerPos: { x: 0, y: 0, z: 0 }, sourcePos: { x: 150, y: 0, z: 0 }, maxDistanceMeters: 200 });
+  assert.ok(proxMax200.gain > 0 && proxMax200.gain < 1, '200m proximity must still be audible at 150m');
+
+  const permMuted = resolvePeerAudioPermissions({ voiceMode: 'party', allowCarStereo: true, peerMuted: true });
+  assert.deepEqual(permMuted, { hearVoice: false, hearCarStereo: false, voiceScale: 0, stereoScale: 0 }, 'Per-player mute must mute both voice and car stereo');
+  const permVoiceOff = resolvePeerAudioPermissions({ voiceMode: 'off', allowCarStereo: true, localAlive: true, remoteAlive: true });
+  assert.equal(permVoiceOff.hearVoice, false, 'voiceMode off must disable voice');
+  assert.equal(permVoiceOff.hearCarStereo, true, 'Car Stereo must remain enabled when voiceMode is off');
+  const permTeamSame = resolvePeerAudioPermissions({ voiceMode: 'teams', localPlayerRole: 'cop', remotePlayerRole: 'cop' });
+  const permTeamDiff = resolvePeerAudioPermissions({ voiceMode: 'teams', localPlayerRole: 'cop', remotePlayerRole: 'runner' });
+  assert.equal(permTeamSame.hearVoice, true);
+  assert.equal(permTeamDiff.hearVoice, false);
+  const permSpecClosed = resolvePeerAudioPermissions({ voiceMode: 'party', allowOpenSpectatorVoice: false, localAlive: true, remoteAlive: false });
+  const permSpecToSpec = resolvePeerAudioPermissions({ voiceMode: 'party', allowOpenSpectatorVoice: false, localAlive: false, remoteAlive: false });
+  const permSpecOpen = resolvePeerAudioPermissions({ voiceMode: 'party', allowOpenSpectatorVoice: true, localAlive: true, remoteAlive: false });
+  assert.equal(permSpecClosed.hearVoice, false, 'Spectator voice must be hidden from alive players when allowOpenSpectatorVoice is false');
+  assert.equal(permSpecToSpec.hearVoice, true, 'Spectators must hear other spectators');
+  assert.equal(permSpecOpen.hearVoice, true, 'allowOpenSpectatorVoice must allow spectators to talk to alive players');
+
+  const voiceMgr = new VoiceAndStereoManager({ soundManager: sm, multiplayer: cloudHost, autoBindMultiplayer: false });
+  const snap0 = voiceMgr.getUiSnapshot();
+  assert.equal(snap0.joined, false);
+  assert.equal(snap0.micMode, 'open');
+  voiceMgr.setMicMode('ptt');
+  assert.equal(voiceMgr.getUiSnapshot().effectiveMicTx, false, 'PTT idle must gate mic TX');
+  voiceMgr.setPttActive(true);
+  assert.equal(voiceMgr.getUiSnapshot().effectiveMicTx, false, 'Not joined must keep effectiveMicTx false');
+  voiceMgr.setPeerMuted('peer_mute_test', true);
+  assert.equal(voiceMgr.isPeerMuted('peer_mute_test'), true);
+  assert.ok(voiceMgr.getUiSnapshot().mutedPeerIds.includes('peer_mute_test'));
+  voiceMgr.destroy();
+
   console.log('5. Checking HTTP static server, path traversal guard (negative check), & 2-phone Party WebSocket match...');
   const srv = await startServer(0, '127.0.0.1');
   try {
@@ -1452,8 +1522,10 @@ async function runAllChecks() {
     assert.equal(iconRes.status, 200, 'icon-180.png must serve 200 OK');
     const swRes = await httpGet(`http://127.0.0.1:${port}/sw.js`);
     assert.equal(swRes.status, 200, 'sw.js must serve 200 OK');
-    assert.ok(swRes.body.includes("CACHE_NAME = 'smashy-kart-shell-v6'"), 'sw.js CACHE_NAME must be bumped to smashy-kart-shell-v6');
+    assert.ok(swRes.body.includes("CACHE_NAME = 'smashy-kart-shell-v7'"), 'sw.js CACHE_NAME must be bumped to smashy-kart-shell-v7');
+    assert.equal(swRes.body.includes('smashy-kart-shell-v6'), false, 'sw.js must not reference stale v6 cache');
     assert.equal(swRes.body.includes('smashy-kart-shell-v5'), false, 'sw.js must not reference stale v5 cache');
+    assert.ok(swRes.body.includes('./js/voice.js'), 'sw.js PRECACHE_ASSETS must include ./js/voice.js');
 
     const mainJsRes = await httpGet(`http://127.0.0.1:${port}/js/main.js`);
     assert.equal(mainJsRes.status, 200);
@@ -1762,9 +1834,187 @@ async function runAllChecks() {
     assert.equal(copWinResults.winnerTeam, 'cop', 'Eliminating all runners must crown winnerTeam: cop');
     assert.equal(copWinResults.winnerName, 'Tanner');
 
+    // 5b. LAN WS Voice Settings Sync, Targeted rtc_signal, voice_state & Eliminated Spectator Bypass
+    p1.send({ type: 'return_to_lobby' });
+    await Promise.all([
+      p1.waitFor((m) => m.type === 'return_to_lobby'),
+      p2.waitFor((m) => m.type === 'return_to_lobby'),
+    ]);
+    p1.send({ type: 'update_profile', profile: { playerRole: 'runner', vehicleId: 'sedan' } });
+    p2.send({ type: 'update_profile', profile: { playerRole: 'runner', vehicleId: 'kart' } });
+    await p1.waitFor((m) => m.type === 'room_state' && m.players?.length === 2 && m.players.every((pl) => pl.playerRole === 'runner'));
+
+    const p3Voice = await connectTestWs(port);
+    const p3Welcome = await p3Voice.waitFor((m) => m.type === 'welcome');
+    p3Voice.send({
+      type: 'join_room',
+      code: created.code,
+      profile: { name: 'SpectatorTest', characterMode: 'car_driver', vehicleId: 'sedan', ready: true },
+    });
+    await p3Voice.waitFor((m) => m.type === 'room_joined');
+    await p1.waitFor((m) => m.type === 'room_state' && m.players?.length === 3);
+
+    const pOther = await connectTestWs(port);
+    await pOther.waitFor((m) => m.type === 'welcome');
+    pOther.send({
+      type: 'create_room',
+      profile: { name: 'Outsider', characterMode: 'car_driver', vehicleId: 'sedan', ready: true },
+      settings: { biome: 'city' },
+    });
+    const otherCreated = await pOther.waitFor((m) => m.type === 'room_joined');
+
+    // Host voice settings sync & clamping
+    p1.send({
+      type: 'update_room_settings',
+      settings: {
+        voiceMode: 'proximity',
+        voiceProximityMeters: 120,
+        allowOpenSpectatorVoice: true,
+        allowCarStereo: false,
+      },
+    });
+    const voiceSyncP2 = await p2.waitFor((m) => m.type === 'room_settings_updated' && m.settings?.voiceMode === 'proximity');
+    const voiceSyncP3 = await p3Voice.waitFor((m) => m.type === 'room_settings_updated' && m.settings?.voiceMode === 'proximity');
+    assert.equal(voiceSyncP2.settings.voiceProximityMeters, 120);
+    assert.equal(voiceSyncP2.settings.allowOpenSpectatorVoice, true);
+    assert.equal(voiceSyncP2.settings.allowCarStereo, false);
+    assert.equal(voiceSyncP3.settings.voiceProximityMeters, 120);
+
+    p1.send({
+      type: 'update_room_settings',
+      settings: { voiceMode: 'invalid_voice_mode', voiceProximityMeters: 999 },
+    });
+    const voiceClampHigh = await p2.waitFor((m) => m.type === 'room_settings_updated' && m.settings?.voiceProximityMeters === 200);
+    assert.equal(voiceClampHigh.settings.voiceMode, 'proximity', 'Invalid voiceMode must be rejected and preserve previous valid mode');
+    assert.equal(sanitizeRoomSettingsPayload({}, { voiceMode: 'invalid_voice_mode' }).voiceMode, 'off', 'Invalid voiceMode with no prior mode must default to off');
+
+    p1.send({
+      type: 'update_room_settings',
+      settings: { voiceMode: 'teams', voiceProximityMeters: 5, allowOpenSpectatorVoice: false, allowCarStereo: true },
+    });
+    const voiceClampLow = await p2.waitFor((m) => m.type === 'room_settings_updated' && m.settings?.voiceMode === 'teams');
+    assert.equal(voiceClampLow.settings.voiceProximityMeters, 20, 'voiceProximityMeters must clamp to min 20');
+    assert.equal(voiceClampLow.settings.allowOpenSpectatorVoice, false);
+    assert.equal(voiceClampLow.settings.allowCarStereo, true);
+
+    const guestVoiceApplied = applyHostSettingsToClient(
+      { ...createDefaultSettings(), voiceMicMode: 'ptt', carStereoEnabled: false, mutedPeerIds: ['noisy_peer'] },
+      voiceClampLow.settings,
+      { isHost: false }
+    );
+    assert.equal(guestVoiceApplied.voiceMode, 'teams');
+    assert.equal(guestVoiceApplied.voiceProximityMeters, 20);
+    assert.equal(guestVoiceApplied.voiceMicMode, 'ptt', 'Host settings must preserve personal voiceMicMode');
+    assert.equal(guestVoiceApplied.carStereoEnabled, false, 'Host settings must preserve personal carStereoEnabled');
+    assert.deepEqual(guestVoiceApplied.mutedPeerIds, ['noisy_peer'], 'Host settings must preserve personal mutedPeerIds');
+
+    // Targeted rtc_signal relay & sender/room/self-target validation
+    p1.send({
+      type: 'rtc_signal',
+      fromId: 'forged_sender',
+      targetId: p2Joined.playerId,
+      signalType: 'offer',
+      sdp: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' },
+      trackMap: { micStreamId: 'mic_p1', stereoStreamId: 'stereo_p1' },
+    });
+    const rtcOfferP2 = await p2.waitFor((m) => m.type === 'rtc_signal' && m.signalType === 'offer');
+    assert.equal(rtcOfferP2.fromId, created.playerId, 'Server must overwrite rtc_signal fromId with authentic sender');
+    assert.equal(rtcOfferP2.targetId, p2Joined.playerId);
+    assert.equal(rtcOfferP2.trackMap?.micStreamId, 'mic_p1');
+
+    p2.send({
+      type: 'rtc_signal',
+      targetId: created.playerId,
+      signalType: 'ice_batch',
+      candidates: [{ candidate: 'candidate:1 1 udp 2122260223 127.0.0.1 50000 typ host', sdpMid: '0', sdpMLineIndex: 0 }],
+    });
+    const rtcIceP1 = await p1.waitFor((m) => m.type === 'rtc_signal' && m.signalType === 'ice_batch');
+    assert.equal(rtcIceP1.fromId, p2Joined.playerId);
+    assert.equal(rtcIceP1.candidates?.length, 1);
+
+    // Self-target and cross-room rtc_signal must be rejected
+    p1.send({
+      type: 'rtc_signal',
+      targetId: created.playerId,
+      signalType: 'ice',
+      candidate: { candidate: 'candidate:self 1 udp 1 127.0.0.1 50001 typ host', sdpMid: '0', sdpMLineIndex: 0 },
+    });
+    p1.send({
+      type: 'rtc_signal',
+      targetId: otherCreated.playerId,
+      signalType: 'offer',
+      sdp: { type: 'offer', sdp: 'v=0\r\n' },
+    });
+    await expectNoWsMsg(p3Voice, (m) => m.type === 'rtc_signal', 120, 'unrelated peer rtc_signal');
+    await expectNoWsMsg(p1, (m) => m.type === 'rtc_signal' && m.fromId === created.playerId, 120, 'self-targeted rtc_signal');
+    await expectNoWsMsg(pOther, (m) => m.type === 'rtc_signal', 120, 'cross-room rtc_signal');
+
+    // voice_state broadcast with playerId overwrite
+    p2.send({
+      type: 'voice_state',
+      playerId: 'forged_p1',
+      joined: true,
+      micMuted: false,
+      speaking: true,
+      carStereoActive: true,
+      trackMap: { micStreamId: 'm2', stereoStreamId: 's2' },
+    });
+    const vsP1 = await p1.waitFor((m) => m.type === 'voice_state' && m.playerId === p2Joined.playerId);
+    const vsP3 = await p3Voice.waitFor((m) => m.type === 'voice_state' && m.playerId === p2Joined.playerId);
+    assert.equal(vsP1.joined, true);
+    assert.equal(vsP1.micMuted, false);
+    assert.equal(vsP1.speaking, true);
+    assert.equal(vsP1.carStereoActive, true);
+    assert.equal(vsP1.trackMap?.stereoStreamId, 's2');
+    assert.equal(vsP3.playerId, p2Joined.playerId);
+    await expectNoWsMsg(p2, (m) => m.type === 'voice_state' && m.playerId === p2Joined.playerId, 120, 'echoed self voice_state');
+
+    // Eliminated spectator allowed to signal & send voice_state while blocked from gameplay events
+    p1.send({ type: 'start_match', seed: 555666 });
+    await Promise.all([
+      p1.waitFor((m) => m.type === 'match_countdown' && m.seed === 555666),
+      p2.waitFor((m) => m.type === 'match_countdown' && m.seed === 555666),
+      p3Voice.waitFor((m) => m.type === 'match_countdown' && m.seed === 555666),
+    ]);
+    p2.send({ type: 'player_eliminated', reason: 'wrecked', survivalTime: 0, score: 100, copsWrecked: 0 });
+    await p1.waitFor((m) => m.type === 'player_eliminated' && m.playerId === p2Joined.playerId);
+
+    // Eliminated p2 gameplay events must be blocked
+    p2.send({ type: 'horn_event', x: 99, z: 99 });
+    p2.send({ type: 'ability_event', event: { abilityId: 'super_horn', x: 0, z: 0 } });
+    p2.send({ type: 'pvp_bump', targetId: created.playerId, vx: 10, vy: 2, vz: 10 });
+    p3Voice.send({ type: 'horn_event', x: 77, z: 88 });
+    const p3Horn = await p1.waitFor((m) => m.type === 'horn_event' && m.playerId === p3Welcome.playerId);
+    assert.equal(p3Horn.x, 77);
+    await expectNoWsMsg(p1, (m) => m.type === 'horn_event' && m.playerId === p2Joined.playerId, 120, 'eliminated horn_event');
+    await expectNoWsMsg(p1, (m) => m.type === 'ability_event' && m.playerId === p2Joined.playerId, 120, 'eliminated ability_event');
+    await expectNoWsMsg(p1, (m) => m.type === 'pvp_bump' && m.fromId === p2Joined.playerId, 120, 'eliminated pvp_bump');
+
+    // Eliminated p2 voice signaling & voice_state must STILL be relayed
+    p2.send({
+      type: 'rtc_signal',
+      targetId: created.playerId,
+      signalType: 'ice',
+      candidate: { candidate: 'candidate:spec 1 udp 1 127.0.0.1 50002 typ host', sdpMid: '0', sdpMLineIndex: 0 },
+    });
+    p2.send({
+      type: 'voice_state',
+      joined: true,
+      micMuted: true,
+      speaking: false,
+      carStereoActive: false,
+    });
+    const specRtc = await p1.waitFor((m) => m.type === 'rtc_signal' && m.fromId === p2Joined.playerId && m.signalType === 'ice');
+    assert.equal(specRtc.fromId, p2Joined.playerId);
+    const specVs = await p1.waitFor((m) => m.type === 'voice_state' && m.playerId === p2Joined.playerId && m.micMuted === true);
+    assert.equal(specVs.joined, true);
+
+    p3Voice.close();
+    pOther.close();
     p1.close();
     p2.close();
   } finally {
+    srv.server.closeAllConnections?.();
     await new Promise((res) => srv.server.close(res));
   }
 

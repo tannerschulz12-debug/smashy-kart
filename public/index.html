@@ -61,6 +61,13 @@
             <div class="score-readout"><span id="hud-score">0</span> PTS</div>
           </div>
           <div class="hud-quick-btns">
+            <button id="btn-ingame-voice-roster" class="icon-btn voice-roster-btn hidden" type="button" title="Party Voice &amp; Mute Roster" aria-label="Party Voice and Player Mute Roster" aria-expanded="false">
+              <svg class="ui-svg" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 3a3 3 0 00-3 3v5a3 3 0 006 0V6a3 3 0 00-3-3z" />
+                <path d="M19 10v1a7 7 0 01-14 0v-1" />
+                <path d="M12 18v3m-4 0h8" />
+              </svg>
+            </button>
             <button id="btn-quick-cam" class="icon-btn has-keycap" type="button" title="Switch Camera" aria-label="Switch Camera Angle">
               <svg class="ui-svg" viewBox="0 0 24 24" aria-hidden="true">
                 <rect x="2.5" y="6.5" width="13" height="11" rx="2.5" />
@@ -92,6 +99,20 @@
       </div>
     </div>
 
+    <!-- In-Game Party Voice Roster & Per-Player Mute Popover -->
+    <div id="ingame-voice-popover" class="ingame-voice-popover hidden" role="dialog" aria-label="Party Voice and Mute Roster">
+      <div class="ingame-voice-popover-head">
+        <strong>🎙️ Party Voice &amp; Stereo</strong>
+        <button id="btn-close-ingame-voice" class="tiny-pill" type="button" aria-label="Close voice roster">Done</button>
+      </div>
+      <div id="ingame-voice-summary" class="ingame-voice-summary">Voice OFF</div>
+      <div class="ingame-voice-quick-actions">
+        <button id="btn-popover-join-voice" class="arcade-btn small cyan" type="button">🎙️ Join Voice</button>
+        <button id="btn-popover-car-radio" class="arcade-btn small dark" type="button">📻 Radio: ON</button>
+      </div>
+      <div id="ingame-voice-peers" class="ingame-voice-peers"></div>
+    </div>
+
     <!-- Multiplayer "Who Lasts Longer" Live Survivor Strip -->
     <div id="survivor-strip" class="survivor-strip hidden"></div>
 
@@ -111,7 +132,11 @@
         <strong id="spectator-status">YOU GOT BUSTED!</strong>
         <span id="spectator-watching">Watching survivor...</span>
       </div>
-      <button id="btn-next-spectate" class="arcade-btn small cyan" type="button">Switch Camera</button>
+      <div class="spectator-actions">
+        <button id="btn-spectate-voice" class="arcade-btn small gold" type="button" aria-label="Voice Mic or Push-to-Talk">🎙️ Join Voice</button>
+        <button id="btn-spectate-radio" class="arcade-btn small dark" type="button" aria-label="Toggle Car Stereo Radio">📻 Radio</button>
+        <button id="btn-next-spectate" class="arcade-btn small cyan" type="button">Switch Camera</button>
+      </div>
     </div>
 
     <!-- Customizable Mobile, Claw & Desktop HUD Controls -->
@@ -192,6 +217,23 @@
             <path d="M18.5 6.5a8 8 0 010 11" />
           </svg>
           <kbd id="keycap-horn" class="hud-keycap">H</kbd>
+        </button>
+      </div>
+
+      <!-- 8. Voice Chat Mic / PTT Widget -->
+      <div id="hud-widget-voiceMute" class="hud-widget" data-hud-widget="voiceMute" data-hud-label="Voice Mic / PTT" style="left: 11%; top: 56%;">
+        <button id="btn-hud-voice" class="hud-voice-btn" type="button" aria-label="Join Voice or Mute Mic">
+          <span id="hud-voice-icon" class="hud-voice-icon" aria-hidden="true">🎙️</span>
+          <span id="hud-voice-label" class="hud-voice-label">VOICE</span>
+          <kbd id="keycap-voiceMute" class="hud-keycap">V</kbd>
+        </button>
+      </div>
+
+      <!-- 9. Car Stereo Radio Toggle Widget -->
+      <div id="hud-widget-carRadio" class="hud-widget" data-hud-widget="carRadio" data-hud-label="Car Radio" style="left: 24%; top: 56%;">
+        <button id="btn-hud-car-radio" class="hud-radio-btn" type="button" aria-label="Toggle Car Stereo Radio">
+          <span id="hud-radio-icon" class="hud-radio-icon" aria-hidden="true">📻</span>
+          <span id="hud-radio-label" class="hud-radio-label">RADIO</span>
         </button>
       </div>
     </div>
@@ -566,6 +608,23 @@
               </div>
             </div>
 
+            <!-- Live Voice Chat & 3D Car Stereo Controls -->
+            <div class="host-voice-card">
+              <div class="uq-group">
+                <span class="uq-label">🎙️ Lobby Voice Chat Mode</span>
+                <div class="seg-row tight" id="host-voice-mode-btns">
+                  <button type="button" class="seg-btn active" data-host-vmode="off">🔇 OFF</button>
+                  <button type="button" class="seg-btn" data-host-vmode="party">👥 Party</button>
+                  <button type="button" class="seg-btn" data-host-vmode="teams">🛡️ Teams</button>
+                  <button type="button" class="seg-btn" data-host-vmode="proximity">📍 3D Proximity</button>
+                </div>
+              </div>
+              <div class="slider-row compact-slider">
+                <label for="rng-host-voice-prox">3D Hearing Distance (Proximity &amp; Car Stereo) <span id="val-host-voice-prox">60m</span></label>
+                <input id="rng-host-voice-prox" type="range" min="20" max="200" step="5" value="60" />
+              </div>
+            </div>
+
             <!-- Active Rules Summary Chips -->
             <div id="host-active-rules-chips" class="guest-rule-chips"></div>
 
@@ -610,6 +669,14 @@
               <label class="switch-row">
                 <input id="perm-allow-photos" type="checkbox" checked />
                 <span>Allow custom uploaded photos</span>
+              </label>
+              <label class="switch-row highlight-switch">
+                <input id="perm-open-spectator-voice" type="checkbox" />
+                <span><strong>👁️ Open Spectator Voice</strong> — Let eliminated spectators talk to live players (OFF = spectators talk only to other spectators)</span>
+              </label>
+              <label class="switch-row highlight-switch">
+                <input id="perm-allow-car-stereo" type="checkbox" checked />
+                <span><strong>🎵 Allow 3D Car Stereo Music</strong> — Cars play distance-based looping songs/videos nearby</span>
               </label>
             </div>
           </div>
@@ -1077,6 +1144,37 @@
                   <p class="card-helper">Destroyed buildings collapse into driveable rubble and stay rubble until the round restarts.</p>
                 </div>
               </div>
+
+              <div id="world-voice-stereo-card" class="editor-card">
+                <span class="settings-heading">🎙️ Live Voice Chat &amp; 3D Car Stereo</span>
+                <div class="control-group">
+                  <label class="sub-field-label">Lobby Voice Chat Mode</label>
+                  <div class="seg-row" id="world-voice-mode-btns">
+                    <button type="button" class="seg-btn active" data-world-vmode="off">🔇 OFF</button>
+                    <button type="button" class="seg-btn" data-world-vmode="party">👥 Party</button>
+                    <button type="button" class="seg-btn" data-world-vmode="teams">🛡️ Teams</button>
+                    <button type="button" class="seg-btn" data-world-vmode="proximity">📍 Proximity</button>
+                  </div>
+                </div>
+                <div class="slider-row">
+                  <label for="rng-world-voice-prox">3D Hearing Distance (Voice &amp; Car Stereo) <span id="val-world-voice-prox">60m</span></label>
+                  <input id="rng-world-voice-prox" type="range" min="20" max="200" step="5" value="60" />
+                </div>
+                <label class="switch-row instant-reload-switch" for="chk-world-open-spec-voice">
+                  <input id="chk-world-open-spec-voice" type="checkbox" />
+                  <span class="ai-cops-switch-copy">
+                    <strong>👁️ Open Spectator Voice (ON / OFF)</strong>
+                    <small id="lbl-world-open-spec-voice" class="instant-reload-sub">OFF — Spectators talk only to other spectators</small>
+                  </span>
+                </label>
+                <label class="switch-row instant-reload-switch" for="chk-world-allow-car-stereo">
+                  <input id="chk-world-allow-car-stereo" type="checkbox" checked />
+                  <span class="ai-cops-switch-copy">
+                    <strong>🎵 Allow 3D Car Stereo Music (ON / OFF)</strong>
+                    <small id="lbl-world-allow-car-stereo" class="instant-reload-sub">ON — Cars play 3D proximity music nearby</small>
+                  </span>
+                </label>
+              </div>
             </div>
           </div>
         </div>
@@ -1155,7 +1253,7 @@
           <div class="settings-card">
             <div class="settings-label-row">
               <span class="settings-heading">Camera Angle</span>
-              <span class="settings-shortcut-hint">Cycle: C / V</span>
+              <span class="settings-shortcut-hint">Cycle: C</span>
             </div>
             <div class="seg-row" id="settings-cam-btns">
               <button type="button" class="seg-btn active" data-cam="smashy">Smashy Overhead</button>
@@ -1323,6 +1421,65 @@
           </div>
         </div>
 
+        <div class="settings-grid-two">
+          <div class="settings-card highlight-card">
+            <div class="settings-label-row">
+              <span class="settings-heading">🎙️ Live Voice Chat</span>
+              <span id="settings-voice-status" class="voice-status-pill">Not Joined</span>
+            </div>
+            <div class="voice-actions-row">
+              <button id="btn-settings-join-voice" class="arcade-btn small gold" type="button">🎙️ Join Voice / Enable Mic</button>
+              <button id="btn-settings-mic-mute" class="arcade-btn small dark" type="button" disabled>🔇 Mute Mic</button>
+            </div>
+            <div class="voice-meter-row">
+              <span class="voice-meter-label">Mic Level</span>
+              <div class="voice-meter-track"><div id="voice-speaking-meter-fill" class="voice-speaking-meter-fill"></div></div>
+            </div>
+            <div id="settings-voice-tip" class="voice-tip-banner hidden"></div>
+            <div class="control-group">
+              <label class="sub-field-label">Microphone Mode (Open Mic vs Push-to-Talk)</label>
+              <div class="seg-row" id="settings-mic-mode-btns">
+                <button type="button" class="seg-btn active" data-mic-mode="open">🎙️ Open Mic</button>
+                <button type="button" class="seg-btn" data-mic-mode="ptt">📢 Push-to-Talk (PTT)</button>
+              </div>
+            </div>
+            <div class="settings-footer-row compact-row">
+              <span class="card-helper">Hold HUD Voice button or PTT key when using Push-to-Talk.</span>
+              <button id="btn-settings-jump-keybinds" class="arcade-btn small dark" type="button">⌨️ PTT Keybind</button>
+            </div>
+            <div class="slider-row">
+              <label for="rng-voice-vol">Friends Voice Volume <span id="val-voice-vol">90%</span></label>
+              <input id="rng-voice-vol" type="range" min="0" max="1" step="0.05" value="0.9" />
+            </div>
+            <div class="control-group">
+              <label class="sub-field-label">Mute Individual Friends (Mutes Voice + Car Stereo)</label>
+              <div id="voice-settings-peers" class="voice-settings-peers"></div>
+            </div>
+          </div>
+
+          <div class="settings-card highlight-card">
+            <div class="settings-label-row">
+              <span class="settings-heading">🎵 3D Car Stereo Music</span>
+              <span id="car-stereo-track-badge" class="voice-status-pill">No Track</span>
+            </div>
+            <p class="card-helper">Upload an audio file OR phone video (.mov, .mp4, .mp3, .m4a). Nearby racers hear your car music in 3D!</p>
+            <div class="voice-actions-row">
+              <label class="arcade-btn small cyan" style="cursor:pointer">
+                📁 Upload Song / Video
+                <input id="inp-car-stereo-file" type="file" accept="audio/*,video/*,.mov,.mp4,.m4v,.m4a,.mp3,.wav,.ogg,.webm" hidden />
+              </label>
+              <button id="btn-settings-car-radio" class="arcade-btn small gold" type="button">📻 Car Radio: ON</button>
+              <button id="btn-clear-car-stereo" class="arcade-btn small dark" type="button" disabled>Clear</button>
+            </div>
+            <div id="car-stereo-status" class="voice-status-banner hidden" role="status"></div>
+            <div id="car-stereo-error" class="error-banner hidden" role="alert"></div>
+            <div class="slider-row">
+              <label for="rng-car-stereo-vol">Car Stereo Volume <span id="val-car-stereo-vol">70%</span></label>
+              <input id="rng-car-stereo-vol" type="range" min="0" max="1" step="0.05" value="0.7" />
+            </div>
+          </div>
+        </div>
+
         <div class="settings-card">
           <span class="settings-heading">Custom Voice Clips &amp; Reset</span>
           <p class="card-helper">Record your own screams, horns, crashes, or turbo yells in the Sound Studio.</p>
@@ -1348,6 +1505,8 @@
         <label for="rng-volume">Master Game Volume <span id="val-volume">85%</span></label>
         <input id="rng-volume" type="range" min="0" max="1" step="0.05" value="0.85" />
       </div>
+      <div id="sound-studio-status" class="voice-status-banner hidden" role="status"></div>
+      <div id="sound-studio-error" class="error-banner hidden" role="alert"></div>
       <div id="sound-slots-list" class="sound-slots-list"></div>
     </div>
   </div>

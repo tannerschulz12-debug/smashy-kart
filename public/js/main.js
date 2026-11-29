@@ -33,14 +33,17 @@ import {
   applyHostSettingsToClient,
   resolveEffectiveVehicleTuning,
   resolveEffectiveAbilityTuning,
+  VALID_VOICE_MODES,
+  VOICE_PROXIMITY_BOUNDS,
 } from './config.js';
 import { World } from './world.js';
 import { Renderer3D } from './renderer3d.js';
 import { AbilitySystem } from './abilities.js';
 import { Simulation } from './physics_ai.js';
-import { SoundManager, SOUND_SLOTS } from './audio.js';
+import { SoundManager, SOUND_SLOTS, MEDIA_FILE_ACCEPT } from './audio.js';
 import { PhotoStudio } from './photo_studio.js';
 import { MultiplayerClient } from './multiplayer.js';
+import { VoiceAndStereoManager } from './voice.js';
 
 const SETTINGS_STORAGE_KEY = 'smashy_kart_settings_v1';
 const BEST_STORAGE_KEY = 'smashy_kart_best_v1';
@@ -74,6 +77,8 @@ const HUD_WIDGET_LABELS = {
   gas: 'Manual Gas Pedal',
   useItem: 'Mystery Item Button',
   horn: 'Horn / Taunt Button',
+  voiceMute: 'Voice Mic / PTT',
+  carRadio: 'Car Radio',
 };
 
 const KEYBIND_ACTIONS = [
@@ -83,6 +88,7 @@ const KEYBIND_ACTIONS = [
   { id: 'gas', label: 'Manual Gas', hint: 'Used when Auto-Accelerate is off' },
   { id: 'useItem', label: 'Use Mystery Item', hint: 'Fire RPG, Star, Boost, Bomb' },
   { id: 'horn', label: 'Horn / Shockwave', hint: 'Honk custom voice or horn' },
+  { id: 'voicePtt', label: 'Push-to-Talk (Voice)', hint: 'Hold key to speak in Push-to-Talk mode' },
   { id: 'cycleCamera', label: 'Switch Camera', hint: 'Smashy / Chase / Hood POV' },
   { id: 'pause', label: 'Pause / Settings', hint: 'Toggle in-game settings menu' },
 ];
@@ -94,6 +100,7 @@ const HUD_KEYCAP_MAP = [
   ['keycap-steerLeft', 'steerLeft'],
   ['keycap-steerRight', 'steerRight'],
   ['keycap-gas', 'gas'],
+  ['keycap-voiceMute', 'voicePtt'],
   ['keycap-cam', 'cycleCamera'],
 ];
 
@@ -238,6 +245,14 @@ class SmashyKartApp {
     });
     this.photos = new PhotoStudio();
     this.net = new MultiplayerClient();
+    this.voice = new VoiceAndStereoManager({
+      soundManager: this.sound,
+      multiplayer: this.net,
+      onStateChange: () => this._onVoiceStateChange(),
+    });
+    this.voiceHudPointers = new Set();
+    this.spectateVoicePointers = new Set();
+    this._carStereoPreviewActive = false;
 
     // App mode: 'attract' | 'countdown' | 'playing_solo' | 'playing_party' | 'spectating' | 'gameover'
     this.mode = 'attract';
@@ -341,7 +356,10 @@ class SmashyKartApp {
     this._bindPersonalSettings();
     this._bindPeopleStudio();
     this._bindGarageAndWorld();
+    this._syncVoiceSettingsToManager();
+    this.voice.syncCarStereoTrack({ force: false });
     this._bindSoundStudio();
+    this._bindVoiceAndStereoControls();
     this._bindMultiplayerEvents();
 
     this._refreshAllUiFromSettings();
@@ -420,6 +438,7 @@ class SmashyKartApp {
   _bindGlobalAudioUnlock() {
     const unlockOnce = () => {
       this.sound.unlock();
+      this.voice?._retryBlockedAudioElements?.();
     };
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
     window.addEventListener('touchend', unlockOnce, { passive: true });
@@ -601,6 +620,7 @@ class SmashyKartApp {
 
       if (this._matchesActionCode('pause', e.code) && !e.repeat) {
         const dismissOrder = [
+          'ingame-voice-popover',
           'sound-modal',
           'install-modal',
           'settings-modal',
@@ -614,6 +634,11 @@ class SmashyKartApp {
           if (el && !el.classList.contains('hidden')) {
             e.preventDefault();
             el.classList.add('hidden');
+            if (id === 'ingame-voice-popover') {
+              document.getElementById('btn-ingame-voice-roster')?.setAttribute('aria-expanded', 'false');
+            } else if (id === 'settings-modal') {
+              this._stopAttractCarStereoPreviewIfIdle();
+            }
             return;
           }
         }
@@ -623,6 +648,7 @@ class SmashyKartApp {
           settingsModal.classList.remove('hidden');
           this.keys.clear();
           this._clearTouchState();
+          this._syncVoiceAndStereoUi();
           return;
         }
       } else if (this._matchesActionCode('cycleCamera', e.code) && !e.repeat) {
@@ -638,15 +664,42 @@ class SmashyKartApp {
           this.touchHornQueued = true;
         }
       }
+      if (this._matchesActionCode('voicePtt', e.code) && !e.repeat) {
+        if (
+          this.voice?.joined &&
+          this.voice?.micMuted &&
+          (this.voice.micMode === 'ptt' || this.settings?.voiceMicMode === 'ptt')
+        ) {
+          this.voice.setMicMuted(false);
+        }
+        this.voice?.setPttActive(true);
+      }
     });
 
     window.addEventListener('keyup', (e) => {
       this.keys.delete(e.code);
+      if (
+        this._matchesActionCode('voicePtt', e.code) &&
+        !this._isActionPressed('voicePtt') &&
+        this.voiceHudPointers.size === 0 &&
+        this.spectateVoicePointers.size === 0
+      ) {
+        this.voice?.setPttActive(false);
+      }
     });
 
     window.addEventListener('blur', () => {
       this.keys.clear();
       this._clearTouchState();
+      this.voice?.setPttActive(false);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this.keys.clear();
+        this._clearTouchState();
+        this.voice?.setPttActive(false);
+      }
     });
   }
 
@@ -657,6 +710,9 @@ class SmashyKartApp {
     this.rightBtnPointers.clear();
     this.brakePointers.clear();
     this.gasPointers.clear();
+    this.voiceHudPointers?.clear();
+    this.spectateVoicePointers?.clear();
+    this.voice?.setPttActive(false);
     this.touchSteerLeft = false;
     this.touchSteerRight = false;
     this.touchBrake = false;
@@ -675,6 +731,8 @@ class SmashyKartApp {
       'btn-steer-right',
       'btn-brake',
       'btn-gas',
+      'btn-hud-voice',
+      'btn-spectate-voice',
     ]) {
       document.getElementById(id)?.classList.remove('pressed');
     }
@@ -826,6 +884,7 @@ class SmashyKartApp {
       if (this.editingHudLayout) return;
       this._clearTouchState();
       document.getElementById('settings-modal')?.classList.remove('hidden');
+      this._syncVoiceAndStereoUi();
     });
 
     const pauseBtn = document.getElementById('btn-pause');
@@ -1179,6 +1238,7 @@ class SmashyKartApp {
     document.body.classList.add('editing-hud-layout');
 
     document.getElementById('settings-modal')?.classList.add('hidden');
+    this._stopAttractCarStereoPreviewIfIdle();
     homeEl?.classList.add('hidden');
     this._hideModalsByIds(HUD_OVERLAY_MODAL_IDS);
     hudEl?.classList.remove('hidden');
@@ -1583,6 +1643,9 @@ class SmashyKartApp {
           this._renderKeybindsList();
         }
         document.getElementById(btn.dataset.closeModal)?.classList.add('hidden');
+        if (btn.dataset.closeModal === 'settings-modal') {
+          this._stopAttractCarStereoPreviewIfIdle();
+        }
       });
     });
 
@@ -1650,6 +1713,8 @@ class SmashyKartApp {
     document.getElementById(modalId)?.classList.remove('hidden');
     if (modalId === 'sound-modal') {
       this._renderSoundSlots();
+    } else if (modalId === 'settings-modal') {
+      this._syncVoiceAndStereoUi();
     }
   }
 
@@ -1781,6 +1846,9 @@ class SmashyKartApp {
       pane.classList.toggle('hidden', !active);
       pane.classList.toggle('active', active);
     });
+    if (tabId === 'audio') {
+      this._syncVoiceLiveUi();
+    }
   }
 
   _updateHudKeycaps() {
@@ -1839,6 +1907,7 @@ class SmashyKartApp {
           this._renderKeybindsList();
         }
         settingsModal.classList.add('hidden');
+        this._stopAttractCarStereoPreviewIfIdle();
       }
     });
 
@@ -2076,6 +2145,11 @@ class SmashyKartApp {
       this.settings.soundVolume = defs.soundVolume;
       this.settings.sfxEngineVol = defs.sfxEngineVol;
       this.settings.sfxActionVol = defs.sfxActionVol;
+      this.settings.voiceMicMode = defs.voiceMicMode;
+      this.settings.voiceVolume = defs.voiceVolume;
+      this.settings.carStereoEnabled = defs.carStereoEnabled;
+      this.settings.carStereoVolume = defs.carStereoVolume;
+      this.settings.mutedPeerIds = [...(defs.mutedPeerIds || [])];
       this.settings.hudLayoutPreset = 'thumbs';
       this.settings.hudLayout = cloneHudLayout('thumbs');
       this.settings.keybinds = cloneKeybinds();
@@ -2087,6 +2161,7 @@ class SmashyKartApp {
         action: this.settings.sfxActionVol,
       });
       this._clearTouchState();
+      this._syncVoiceSettingsToManager();
       saveSettings(this.settings);
       this._refreshAllUiFromSettings();
       this._showChaosToast('⚙️ All personal settings reset!');
@@ -2498,6 +2573,11 @@ class SmashyKartApp {
     if (this.net.roomCode && this.net.isHost) {
       this._broadcastHostSettings();
       this._syncHostRuleChipsUi();
+      this.voice?.syncRoomMembers({
+        localId: this.net.playerId,
+        players: this.net.roomState?.players || [],
+        roomSettings: this.net.roomState?.settings || this.settings,
+      });
       if (this.net.roomState && !document.getElementById('lobby-modal')?.classList.contains('hidden')) {
         this._renderLobbyRoom(this.net.roomState);
       }
@@ -2984,6 +3064,51 @@ class SmashyKartApp {
       this.settings.abilityTuning = createDefaultAbilityTuning();
       this._commitSettingsChange();
       this._showChaosToast('↺ All 9 ability tunings reset to default!');
+    });
+
+    document.getElementById('world-voice-mode-btns')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-world-vmode]');
+      if (!btn) return;
+      if (this._isGuestWorldLocked()) {
+        this._showChaosToast('🔒 Voice chat mode is controlled by the Lobby Host!');
+        return;
+      }
+      const mode = btn.dataset.worldVmode;
+      if (!VALID_VOICE_MODES.includes(mode)) return;
+      this.settings.voiceMode = mode;
+      this._commitSettingsChange();
+    });
+
+    const worldProxRng = document.getElementById('rng-world-voice-prox');
+    worldProxRng?.addEventListener('input', () => {
+      if (this._isGuestWorldLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Proximity hearing distance is controlled by the Lobby Host!');
+        return;
+      }
+      const b = VOICE_PROXIMITY_BOUNDS;
+      this.settings.voiceProximityMeters = Math.round(clampNum(worldProxRng.value, b.min, b.max, b.default));
+      this._commitSettingsChange();
+    });
+
+    document.getElementById('chk-world-open-spec-voice')?.addEventListener('change', (e) => {
+      if (this._isGuestWorldLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Spectator voice setting is controlled by the Lobby Host!');
+        return;
+      }
+      this.settings.allowOpenSpectatorVoice = Boolean(e.target.checked);
+      this._commitSettingsChange();
+    });
+
+    document.getElementById('chk-world-allow-car-stereo')?.addEventListener('change', (e) => {
+      if (this._isGuestWorldLocked()) {
+        this._refreshAllUiFromSettings();
+        this._showChaosToast('🔒 Car Stereo policy is controlled by the Lobby Host!');
+        return;
+      }
+      this.settings.allowCarStereo = Boolean(e.target.checked);
+      this._commitSettingsChange();
     });
   }
 
@@ -3968,7 +4093,7 @@ class SmashyKartApp {
           }
           <label class="arcade-btn small cyan" style="cursor:pointer">
             📁 Upload Clip
-            <input type="file" accept="audio/*,video/*" data-upload-slot="${slot}" hidden />
+            <input type="file" accept="${MEDIA_FILE_ACCEPT}" data-upload-slot="${slot}" hidden />
           </label>
           <button type="button" class="arcade-btn small dark" data-play-slot="${slot}">▶ Hear</button>
           ${
@@ -4013,14 +4138,41 @@ class SmashyKartApp {
       row.querySelector('[data-upload-slot]')?.addEventListener('change', async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
+        const statusEl = document.getElementById('sound-studio-status');
+        const errEl = document.getElementById('sound-studio-error');
+        if (errEl) {
+          errEl.textContent = '';
+          errEl.classList.add('hidden');
+        }
+        if (statusEl) {
+          statusEl.textContent = 'Extracting audio from clip...';
+          statusEl.classList.remove('hidden');
+        }
         this.sound.unlock();
         try {
-          await this.sound.uploadAudioFile(slot, file);
+          await this.sound.uploadAudioFile(slot, file, {
+            onStatus: (msg) => {
+              if (statusEl) {
+                statusEl.textContent = msg;
+                statusEl.classList.remove('hidden');
+              }
+            },
+          });
+          if (statusEl) {
+            statusEl.textContent = `Saved clip for ${info.title}!`;
+            statusEl.classList.remove('hidden');
+          }
           this._renderSoundSlots();
           this.sound.previewSlot(slot);
           this._pushHostSoundSlotToLobby(slot, false);
-        } catch {
-          alert('Could not read that sound clip — try a short audio or camera clip.');
+        } catch (err) {
+          if (statusEl) statusEl.classList.add('hidden');
+          if (errEl) {
+            errEl.textContent = err?.message || 'Could not extract audio from that clip.';
+            errEl.classList.remove('hidden');
+          }
+        } finally {
+          e.target.value = '';
         }
       });
 
@@ -4491,6 +4643,7 @@ class SmashyKartApp {
     this._renderAbilityMixer();
     this._updateSoundLobbyBanner();
     this._syncSimPersonalSettings();
+    this._syncVoiceAndStereoUi();
   }
 
   // ======================== MULTIPLAYER PARTY LOBBY ========================
@@ -4613,6 +4766,7 @@ class SmashyKartApp {
       this._wasHost = false;
       this._lobbyHostName = '';
       this._restoreLocalSettings();
+      this._teardownRoomVoice();
       this.sound.clearLobbySounds?.();
       window.history.replaceState({}, '', window.location.pathname);
       this._refreshAllUiFromSettings();
@@ -4673,12 +4827,33 @@ class SmashyKartApp {
       this._wasHost = false;
       this._lobbyHostName = '';
       this._restoreLocalSettings();
+      this._teardownRoomVoice();
       this.sound.clearLobbySounds?.();
       window.history.replaceState({}, '', window.location.pathname);
       this._refreshAllUiFromSettings();
       this._openLobbyModal();
       this._showLobbyError(msg?.message || 'Removed from lobby by Lobby Manager.');
     });
+
+    this.net.on('room_left', () => {
+      this._wasHost = false;
+      this._lobbyHostName = '';
+      this._restoreLocalSettings();
+      this._teardownRoomVoice();
+      this.sound.clearLobbySounds?.();
+      this._refreshAllUiFromSettings();
+    });
+
+    const syncVoiceRosterOnLeave = () => {
+      this.voice?.syncRoomMembers({
+        localId: this.net.playerId,
+        players: this.net.roomState?.players || [],
+        roomSettings: this.net.roomState?.settings || this.settings,
+      });
+      this._syncVoiceLiveUi();
+    };
+    this.net.on('player_left', syncVoiceRosterOnLeave);
+    this.net.on('player_kicked', syncVoiceRosterOnLeave);
 
     this.net.on('room_joined', (msg) => {
       // Ensure our avatar ID uses our network player ID so everyone maps our custom cutout cleanly
@@ -4705,9 +4880,15 @@ class SmashyKartApp {
       document.getElementById('lobby-entry').classList.add('hidden');
       document.getElementById('lobby-room').classList.remove('hidden');
       document.getElementById('lobby-footer')?.classList.remove('hidden');
+      this.voice?.syncRoomMembers({
+        localId: this.net.playerId,
+        players: msg.room?.players || [],
+        roomSettings: msg.room?.settings || this.settings,
+      });
       if (msg.room) this._renderLobbyRoom(msg.room);
       this._updateLobbyConnPill('online');
       this._updateSoundLobbyBanner();
+      this._syncVoiceLiveUi();
     });
 
     this.net.on('room_state', (room) => {
@@ -4728,23 +4909,35 @@ class SmashyKartApp {
       } else if (!isNowHost && room.settings) {
         this._applyHostSettings(room.settings);
       }
+      this.voice?.syncRoomMembers({
+        localId: this.net.playerId,
+        players: room.players || [],
+        roomSettings: room.settings || this.settings,
+      });
       if (!document.getElementById('lobby-modal').classList.contains('hidden')) {
         this._renderLobbyRoom(room);
       } else if (!isNowHost) {
         this._updateGuestRulesBanner(room);
       }
       this._updateSoundLobbyBanner();
+      this._syncVoiceLiveUi();
     });
 
     this.net.on('room_settings_updated', (msg) => {
       if (!this.net.isHost && msg.settings) {
         this._applyHostSettings(msg.settings);
+        this.voice?.syncRoomMembers({
+          localId: this.net.playerId,
+          players: this.net.roomState?.players || [],
+          roomSettings: msg.settings,
+        });
         if (this.net.roomState && !document.getElementById('lobby-modal')?.classList.contains('hidden')) {
           this._renderLobbyRoom(this.net.roomState);
         } else {
           this._updateGuestRulesBanner();
         }
         this._updateSoundLobbyBanner();
+        this._syncVoiceLiveUi();
       }
     });
 
@@ -4929,6 +5122,7 @@ class SmashyKartApp {
 
     this.net.on('return_to_lobby', () => {
       document.getElementById('gameover-modal').classList.add('hidden');
+      this._carStereoPreviewActive = false;
       this._startAttractDemo();
       document.getElementById('home-screen').classList.remove('hidden');
       this._openLobbyModal();
@@ -4944,6 +5138,11 @@ class SmashyKartApp {
       if (this.net.roomCode && this.net.isHost) {
         this._broadcastHostSettings();
         this._syncHostRuleChipsUi();
+        this.voice?.syncRoomMembers({
+          localId: this.net.playerId,
+          players: this.net.roomState?.players || [],
+          roomSettings: this.net.roomState?.settings || this.settings,
+        });
       }
       if (this.net.roomState) this._renderLobbyRoom(this.net.roomState);
     };
@@ -5157,6 +5356,37 @@ class SmashyKartApp {
     bindPerm('perm-allow-car', 'allowCarChoice');
     bindPerm('perm-allow-mode', 'allowModeChoice');
     bindPerm('perm-allow-photos', 'allowCustomPhotos');
+
+    document.getElementById('host-voice-mode-btns')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-host-vmode]');
+      if (!btn || !this.net.isHost) return;
+      const mode = btn.dataset.hostVmode;
+      if (!VALID_VOICE_MODES.includes(mode)) return;
+      this.settings.voiceMode = mode;
+      syncHostRules();
+    });
+
+    const hostProxRng = document.getElementById('rng-host-voice-prox');
+    hostProxRng?.addEventListener('input', () => {
+      if (!this.net.isHost) return;
+      const b = VOICE_PROXIMITY_BOUNDS;
+      this.settings.voiceProximityMeters = Math.round(clampNum(hostProxRng.value, b.min, b.max, b.default));
+      syncHostRules();
+    });
+
+    const permOpenSpecVoiceEl = document.getElementById('perm-open-spectator-voice');
+    permOpenSpecVoiceEl?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      this.settings.allowOpenSpectatorVoice = Boolean(permOpenSpecVoiceEl.checked);
+      syncHostRules();
+    });
+
+    const permAllowStereoEl = document.getElementById('perm-allow-car-stereo');
+    permAllowStereoEl?.addEventListener('change', () => {
+      if (!this.net.isHost) return;
+      this.settings.allowCarStereo = Boolean(permAllowStereoEl.checked);
+      syncHostRules();
+    });
   }
 
   _snapshotPreRoomSettings() {
@@ -5199,6 +5429,11 @@ class SmashyKartApp {
       'hudLayout',
       'keybinds',
       'customCopsEnabled',
+      'voiceMicMode',
+      'voiceVolume',
+      'carStereoEnabled',
+      'carStereoVolume',
+      'mutedPeerIds',
     ];
     for (const k of personalKeys) {
       if (Object.hasOwn(this.settings, k)) {
@@ -5207,6 +5442,7 @@ class SmashyKartApp {
     }
     this.settings = sanitizeClientSettings(restored);
     saveSettings(this.settings);
+    this._syncVoiceSettingsToManager();
     this.sim?.updateSettings?.(this.settings);
     this.abilities?.updateSettings?.(this.settings);
     this.world?.updateOptions?.(this._getWorldResetOptions());
@@ -5266,6 +5502,13 @@ class SmashyKartApp {
       }
     } else {
       this.world?.updateOptions?.(this._getWorldResetOptions());
+    }
+    if (this.net.roomCode) {
+      this.voice?.syncRoomMembers({
+        localId: this.net.playerId,
+        players: this.net.roomState?.players || [],
+        roomSettings: this.settings,
+      });
     }
     this._refreshAllUiFromSettings();
   }
@@ -5331,6 +5574,20 @@ class SmashyKartApp {
       document.querySelectorAll('#host-univ-map .seg-btn').forEach((b) =>
         b.classList.toggle('active', b.dataset.ubiome === curBiome)
       );
+      const curVoiceMode = VALID_VOICE_MODES.includes(rs.voiceMode) ? rs.voiceMode : 'off';
+      document.querySelectorAll('#host-voice-mode-btns [data-host-vmode]').forEach((b) =>
+        b.classList.toggle('active', b.dataset.hostVmode === curVoiceMode)
+      );
+      const bProx = VOICE_PROXIMITY_BOUNDS;
+      const curProxM = Math.round(clampNum(rs.voiceProximityMeters, bProx.min, bProx.max, bProx.default));
+      const hostProxEl = document.getElementById('rng-host-voice-prox');
+      const hostProxLbl = document.getElementById('val-host-voice-prox');
+      if (hostProxEl) hostProxEl.value = String(curProxM);
+      if (hostProxLbl) hostProxLbl.textContent = `${curProxM}m`;
+      const openSpecChk = document.getElementById('perm-open-spectator-voice');
+      if (openSpecChk) openSpecChk.checked = Boolean(rs.allowOpenSpectatorVoice);
+      const allowStereoChk = document.getElementById('perm-allow-car-stereo');
+      if (allowStereoChk) allowStereoChk.checked = rs.allowCarStereo !== false;
       const hostChipsEl = document.getElementById('host-active-rules-chips');
       if (hostChipsEl) {
         hostChipsEl.innerHTML = this._buildRoomRuleChipsHtml(rs);
@@ -5368,12 +5625,15 @@ class SmashyKartApp {
       cop_tank: '🪖 Tank',
     };
 
+    const voiceSnap = this.voice?.getUiSnapshot?.();
     const rosterEl = document.getElementById('lobby-roster');
     rosterEl.innerHTML = '';
     for (const p of players) {
       const isCopPlayer = p.playerRole === 'cop';
+      const isMe = Boolean(this.net.playerId && p.id === this.net.playerId);
       const card = document.createElement('div');
       card.className = `roster-card${p.ready ? ' ready' : ''}${isCopPlayer ? ' cop-roster-card' : ''}`;
+      card.dataset.peerId = String(p.id || '');
       const veh = VEHICLES.find((v) => v.id === p.vehicleId) || VEHICLES[0];
       const copVeh = COP_VEHICLES.find((c) => c.id === p.copVehicleId) || COP_VEHICLES[2] || COP_VEHICLES[0];
       const modeLabel = isCopPlayer
@@ -5389,13 +5649,20 @@ class SmashyKartApp {
       const fallbackImg = this._safeImgSrc(this._getSelectedPerson()?.dataUrl);
       const safeAvatar = this._safeImgSrc(p.avatarDataUrl) || fallbackImg;
       const canKick = isHost && p.id !== room.hostId;
+      const badgesHtml = this._buildPeerVoiceBadgesHtml(p.id, isMe, voiceSnap);
+      const isMutedByMe = !isMe && Boolean(this.voice?.isPeerMuted?.(p.id));
+      const safePid = this._escapeHtml(p.id);
       card.innerHTML = `
         <img src="${safeAvatar}" alt="${this._escapeHtml(p.name)}" />
         <div class="roster-meta">
           <div class="roster-name">${this._escapeHtml(p.name)} ${p.id === room.hostId ? '👑' : ''} ${copTagHtml}</div>
           <div class="roster-sub">${this._escapeHtml(modeLabel)} · ${p.ready ? 'READY' : 'Picking...'}</div>
+          <div class="roster-voice-badges" data-roster-badges="${safePid}">${badgesHtml}</div>
         </div>
-        ${canKick ? `<button type="button" class="tiny-pill" data-kick-id="${this._escapeHtml(p.id)}">Kick</button>` : ''}
+        <div class="roster-actions">
+          ${!isMe ? `<button type="button" class="roster-mute-btn${isMutedByMe ? ' is-muted' : ''}" data-mute-peer-id="${safePid}">${isMutedByMe ? '🔇 Muted' : '🔊 Mute'}</button>` : ''}
+          ${canKick ? `<button type="button" class="tiny-pill" data-kick-id="${safePid}">Kick</button>` : ''}
+        </div>
       `;
       card.querySelector('[data-kick-id]')?.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -5468,6 +5735,30 @@ class SmashyKartApp {
       chips.push({ label: '🎙️ Host Sounds ON', cls: 'is-accent' });
     }
 
+    const vMode = VALID_VOICE_MODES.includes(rs.voiceMode) ? rs.voiceMode : 'off';
+    const proxM = Math.round(clampNum(rs.voiceProximityMeters, VOICE_PROXIMITY_BOUNDS.min, VOICE_PROXIMITY_BOUNDS.max, VOICE_PROXIMITY_BOUNDS.default));
+    if (vMode === 'party') {
+      chips.push({ label: '👥 Party Voice', cls: 'is-accent' });
+    } else if (vMode === 'teams') {
+      chips.push({ label: '🛡️ Teams Voice', cls: 'is-accent' });
+    } else if (vMode === 'proximity') {
+      chips.push({ label: `📍 Proximity Voice (${proxM}m)`, cls: 'is-accent' });
+    } else {
+      chips.push({ label: '🔇 Voice OFF', cls: '' });
+    }
+    if (vMode !== 'off') {
+      chips.push(
+        rs.allowOpenSpectatorVoice
+          ? { label: '👁️ Open Spectator Voice', cls: 'is-accent' }
+          : { label: '🔇 Spectators Isolated', cls: '' }
+      );
+    }
+    chips.push(
+      rs.allowCarStereo !== false
+        ? { label: `🎵 Car Stereo ON (${proxM}m)`, cls: 'is-accent' }
+        : { label: '🔇 Car Stereo OFF', cls: 'is-warn' }
+    );
+
     return chips
       .map((c) => `<span class="guest-rule-chip${c.cls ? ` ${c.cls}` : ''}">${this._escapeHtml(c.label)}</span>`)
       .join('');
@@ -5491,8 +5782,11 @@ class SmashyKartApp {
     document.getElementById('danger-vignette').classList.add('hidden');
     document.getElementById('speed-lines').classList.add('hidden');
     document.getElementById('world-labels').innerHTML = '';
+    document.getElementById('ingame-voice-popover')?.classList.add('hidden');
     this.sound.updateLoopSounds(0, false, 1, false, true);
+    this._enforceAttractCarStereoGuard();
     this._respawnAttractHero();
+    this._syncVoiceLiveUi();
   }
 
   _respawnAttractHero() {
@@ -5534,6 +5828,8 @@ class SmashyKartApp {
     }
     this._wasHost = false;
     this._lobbyHostName = '';
+    this._carStereoPreviewActive = false;
+    this._teardownRoomVoice();
     this._restoreLocalSettings();
     this.sound.clearLobbySounds?.();
     this._updateSoundLobbyBanner();
@@ -5563,7 +5859,9 @@ class SmashyKartApp {
     document.getElementById('hud')?.classList.remove('hidden');
 
     this.mode = 'playing_solo';
+    this._enforceAttractCarStereoGuard();
     this._applyHudLayout();
+    this._syncVoiceLiveUi();
   }
 
   _beginPartyCountdown(msg) {
@@ -5651,8 +5949,11 @@ class SmashyKartApp {
     document.getElementById('survivor-strip')?.classList.add('hidden');
 
     this.countdownLeft = msg.countdownSec || 3.0;
+    this._carStereoPreviewActive = false;
     this.mode = 'countdown';
+    this._enforceAttractCarStereoGuard();
     this._applyHudLayout();
+    this._syncVoiceLiveUi();
   }
 
   _exitToMainMenu() {
@@ -5667,6 +5968,8 @@ class SmashyKartApp {
     }
     this._wasHost = false;
     this._lobbyHostName = '';
+    this._carStereoPreviewActive = false;
+    this._teardownRoomVoice();
     this._restoreLocalSettings();
     this.sound.clearLobbySounds?.();
     this._hideNukeOverlays();
@@ -6077,10 +6380,12 @@ class SmashyKartApp {
 
       const aliveRemotes = this.sim.remotePlayers.filter((rp) => rp.alive !== false);
       this.mode = 'spectating';
+      this._applyHudLayout();
       if (aliveRemotes.length >= 1) {
         document.getElementById('spectator-bar').classList.remove('hidden');
         document.getElementById('spectator-status').textContent = lp?.eliminatedText || 'YOU ARE OUT!';
       }
+      this._syncVoiceLiveUi();
       return;
     }
 
@@ -6095,10 +6400,14 @@ class SmashyKartApp {
 
   _showGameOverModal({ isParty, winnerId, winnerName, winnerTeam, standings, reason }) {
     this.mode = 'gameover';
+    this._clearTouchState();
+    this._carStereoPreviewActive = false;
     this.sound.updateLoopSounds(0, false, 1, false, true);
     this._hideNukeOverlays();
     document.getElementById('spectator-bar').classList.add('hidden');
+    document.getElementById('ingame-voice-popover')?.classList.add('hidden');
     document.getElementById('danger-vignette').classList.add('hidden');
+    this._enforceAttractCarStereoGuard();
     document.getElementById('speed-lines').classList.add('hidden');
     document.getElementById('settings-modal').classList.add('hidden');
     this._hideModalsByIds(HUD_OVERLAY_MODAL_IDS);
@@ -6493,6 +6802,64 @@ class SmashyKartApp {
       { povFov: this.settings.povFov || 78 }
     );
 
+    if ((this.mode !== 'attract' && this.mode !== 'gameover') || Boolean(this.net?.roomCode)) {
+      const lp = this.sim?.localPlayer;
+      const isLobbyIdle = this.mode === 'attract' || this.mode === 'gameover';
+      const localAlive =
+        this.mode === 'spectating' || this.mode === 'gameover'
+          ? false
+          : this.mode === 'playing_party' || this.mode === 'playing_solo' || this.mode === 'countdown'
+            ? lp?.alive !== false
+            : true;
+      const guestCopsBlocked = Boolean(
+        this.net?.roomCode && !this.net.isHost && this.settings.lobbyRules?.allowPlayerCops === false
+      );
+      const localRole = isLobbyIdle
+        ? (guestCopsBlocked ? 'runner' : (this.settings?.playerRole === 'cop' ? 'cop' : 'runner'))
+        : (lp?.playerRole || this.settings.playerRole || 'runner');
+      const remoteMap = new Map();
+      const remotes = isLobbyIdle ? [] : (this.sim?.remotePlayers || []);
+      for (let i = 0; i < remotes.length; i++) {
+        const rp = remotes[i];
+        if (rp && rp.id) remoteMap.set(String(rp.id), rp);
+      }
+      const roomPlayers = this.net?.roomState?.players;
+      if (Array.isArray(roomPlayers)) {
+        for (let i = 0; i < roomPlayers.length; i++) {
+          const p = roomPlayers[i];
+          const pid = p?.id ?? p?.playerId;
+          if (!pid) continue;
+          const key = String(pid);
+          if (this.net?.playerId && key === String(this.net.playerId)) continue;
+          const existing = remoteMap.get(key);
+          if (!existing) {
+            remoteMap.set(key, {
+              id: key,
+              playerRole: p.playerRole === 'cop' ? 'cop' : 'runner',
+              alive: true,
+            });
+          } else if (!existing.playerRole && p.playerRole) {
+            existing.playerRole = p.playerRole === 'cop' ? 'cop' : 'runner';
+          }
+        }
+      }
+      const allowLocalCarStereoPlayback = !isLobbyIdle || Boolean(this._carStereoPreviewActive);
+      const allowLocalCarStereoTx = !isLobbyIdle;
+      this.voice?.updateSpatialAudio({
+        listenerPos: focusEntity || lp || { x: 0, y: 0, z: 0 },
+        camRightX: this.renderer?.viewMatrix?.[0],
+        camRightZ: this.renderer?.viewMatrix?.[8],
+        fallbackYaw: focusEntity?.angle ?? lp?.angle ?? 0,
+        localRole,
+        localAlive,
+        remotePlayersMap: remoteMap,
+        roomSettings: this.net?.roomCode ? (this.net.roomState?.settings || this.settings) : this.settings,
+        isLobbyIdle,
+        allowLocalCarStereoPlayback,
+        allowLocalCarStereoTx,
+      });
+    }
+
     const activeProjectiles = this.sim.getProjectiles();
     const allVisualProjectiles =
       Array.isArray(this.sim.hazards) && this.sim.hazards.length > 0
@@ -6834,6 +7201,792 @@ class SmashyKartApp {
     }
 
     container.innerHTML = html;
+  }
+
+  // ======================== VOICE CHAT, 3D PROXIMITY & CAR STEREO ========================
+
+  _syncVoiceSettingsToManager() {
+    if (!this.voice) return;
+    const s = this.settings || {};
+    const isIdle = this.mode === 'attract' || this.mode === 'gameover';
+    this.voice.setLocalCarStereoPolicy?.({
+      allowPlayback: !isIdle || Boolean(this._carStereoPreviewActive),
+      allowTx: !isIdle,
+    });
+    this.voice.setMicMode(s.voiceMicMode === 'ptt' ? 'ptt' : 'open');
+    this.voice.setVoiceVolume(clampNum(s.voiceVolume, 0, 1, 0.9));
+    this.voice.setCarRadioEnabled(s.carStereoEnabled !== false);
+    this.voice.setCarStereoVolume(clampNum(s.carStereoVolume, 0, 1, 0.7));
+    const desiredMuted = new Set(
+      Array.isArray(s.mutedPeerIds) ? s.mutedPeerIds.map((id) => String(id)).filter(Boolean) : []
+    );
+    for (const existingId of Array.from(this.voice.mutedPeerIds || [])) {
+      if (!desiredMuted.has(existingId)) this.voice.setPeerMuted(existingId, false);
+    }
+    for (const id of desiredMuted) {
+      if (!this.voice.isPeerMuted(id)) this.voice.setPeerMuted(id, true);
+    }
+    this._enforceAttractCarStereoGuard();
+  }
+
+  _enforceAttractCarStereoGuard() {
+    if (this.mode === 'attract' || this.mode === 'gameover') {
+      const allowPreview = Boolean(this._carStereoPreviewActive);
+      this.voice?.setLocalCarStereoPolicy?.({
+        allowPlayback: allowPreview,
+        allowTx: false,
+      });
+      if (allowPreview) {
+        this.sound?.setCarStereoPlayback?.({
+          active: this.settings?.carStereoEnabled !== false,
+          localVolume: clampNum(this.settings?.carStereoVolume, 0, 1, 0.7),
+          transmitGain: 0,
+        });
+      } else {
+        this.sound?.setCarStereoPlayback?.({ active: false, transmitGain: 0 });
+      }
+    } else {
+      this.voice?.setLocalCarStereoPolicy?.({
+        allowPlayback: true,
+        allowTx: true,
+      });
+    }
+  }
+
+  _stopAttractCarStereoPreviewIfIdle() {
+    this._carStereoPreviewActive = false;
+    if (this.mode === 'attract' || this.mode === 'gameover') {
+      this._enforceAttractCarStereoGuard();
+    }
+  }
+
+  _teardownRoomVoice() {
+    this.voiceHudPointers?.clear();
+    this.spectateVoicePointers?.clear();
+    document.getElementById('btn-hud-voice')?.classList.remove('pressed');
+    document.getElementById('btn-spectate-voice')?.classList.remove('pressed');
+    if (this.voice) {
+      this.voice.syncRoomMembers({
+        localId: this.net?.playerId || null,
+        players: [],
+        roomSettings: this.settings,
+      });
+      if (this.voice.pttActive) {
+        this.voice.setPttActive(false);
+      }
+      if (this.voice.joined) {
+        this.voice.leaveVoice();
+      }
+      if (this.voice.pttActive) {
+        this.voice.setPttActive(false);
+      }
+    }
+    document.getElementById('ingame-voice-popover')?.classList.add('hidden');
+    document.getElementById('btn-ingame-voice-roster')?.setAttribute('aria-expanded', 'false');
+    if (this.mode === 'attract' || this.mode === 'gameover') {
+      this._carStereoPreviewActive = false;
+      this._enforceAttractCarStereoGuard();
+    }
+  }
+
+  _onVoiceStateChange() {
+    if (this.voice && !this.voice.joined) {
+      this.voiceHudPointers?.clear();
+      this.spectateVoicePointers?.clear();
+      document.getElementById('btn-hud-voice')?.classList.remove('pressed');
+      document.getElementById('btn-spectate-voice')?.classList.remove('pressed');
+      if (this.voice.pttActive) {
+        this.voice.setPttActive(false);
+      }
+    }
+    this._enforceAttractCarStereoGuard();
+    this._syncVoiceLiveUi();
+  }
+
+  _togglePeerMute(peerId) {
+    const pid = String(peerId || '').trim();
+    if (!pid || !this.voice) return;
+    if (this.net?.playerId && pid === String(this.net.playerId)) return;
+    const nextMuted = !this.voice.isPeerMuted(pid);
+    this.voice.setPeerMuted(pid, nextMuted);
+    this.settings.mutedPeerIds = Array.from(this.voice.mutedPeerIds || []).slice(0, 64);
+    saveSettings(this.settings);
+    this._syncVoiceLiveUi();
+  }
+
+  _toggleLocalCarRadio() {
+    const nextEnabled = !(this.settings.carStereoEnabled !== false);
+    this.settings.carStereoEnabled = nextEnabled;
+    saveSettings(this.settings);
+    const settingsVisible = !document.getElementById('settings-modal')?.classList.contains('hidden');
+    if (this.mode === 'attract' || this.mode === 'gameover') {
+      this._carStereoPreviewActive = Boolean(
+        settingsVisible && nextEnabled && this.sound.getCarStereoInfo?.()?.hasTrack
+      );
+    }
+    this.voice?.setCarRadioEnabled(nextEnabled);
+    if (this.mode === 'attract' || this.mode === 'gameover') {
+      this._enforceAttractCarStereoGuard();
+    }
+    this._syncVoiceLiveUi();
+    const info = this.sound.getCarStereoInfo?.();
+    if (nextEnabled && !info?.hasTrack) {
+      this._showChaosToast('📻 Car Radio ON — upload a song or video in Settings → Audio & Voice!');
+    } else {
+      this._showChaosToast(nextEnabled ? '📻 Car Radio ON' : '🔇 Car Radio OFF');
+    }
+  }
+
+  _bindVoiceActionButton(el, pointerSet) {
+    if (!el) return;
+    el.addEventListener('pointerdown', (e) => {
+      if (this.editingHudLayout) return;
+      e.stopPropagation();
+      if (this.voice?.joined && (this.settings.voiceMicMode || 'open') === 'ptt') {
+        e.preventDefault();
+        el.setPointerCapture?.(e.pointerId);
+        pointerSet.add(e.pointerId);
+        el.classList.add('pressed');
+        if (this.voice.micMuted) {
+          this.voice.setMicMuted(false);
+        }
+        this.voice.setPttActive(true);
+      }
+    });
+    const releasePtt = (e) => {
+      if (!pointerSet.has(e.pointerId)) return;
+      pointerSet.delete(e.pointerId);
+      el.classList.remove('pressed');
+      if (
+        this.voiceHudPointers.size === 0 &&
+        this.spectateVoicePointers.size === 0 &&
+        !this._isActionPressed('voicePtt')
+      ) {
+        this.voice?.setPttActive(false);
+      }
+    };
+    el.addEventListener('pointerup', releasePtt);
+    el.addEventListener('pointercancel', releasePtt);
+    el.addEventListener('lostpointercapture', releasePtt);
+
+    el.addEventListener('click', async (e) => {
+      if (this.editingHudLayout) return;
+      e.stopPropagation();
+      this.sound.unlock();
+      if (!this.voice?.joined) {
+        if (this.voice?.pttActive) {
+          this.voice.setPttActive(false);
+        }
+        const joinPromise = this.voice?.joinVoice();
+        this._enforceAttractCarStereoGuard();
+        const res = await joinPromise;
+        this._enforceAttractCarStereoGuard();
+        if (res?.error) {
+          this._showChaosToast(`🎙️ ${res.error}`);
+        } else {
+          this._showChaosToast('🎙️ Joined Voice Chat!');
+        }
+        this._syncVoiceLiveUi();
+        return;
+      }
+      if ((this.settings.voiceMicMode || 'open') !== 'ptt') {
+        const nextMuted = !this.voice.micMuted;
+        this.voice.setMicMuted(nextMuted);
+        this._enforceAttractCarStereoGuard();
+        this._showChaosToast(nextMuted ? '🔇 Mic Muted' : '🎙️ Mic Live');
+        this._syncVoiceLiveUi();
+      }
+    });
+  }
+
+  _bindVoiceAndStereoControls() {
+    this._bindVoiceActionButton(document.getElementById('btn-hud-voice'), this.voiceHudPointers);
+    this._bindVoiceActionButton(document.getElementById('btn-spectate-voice'), this.spectateVoicePointers);
+
+    const hudRadioBtn = document.getElementById('btn-hud-car-radio');
+    hudRadioBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    hudRadioBtn?.addEventListener('click', (e) => {
+      if (this.editingHudLayout) return;
+      e.stopPropagation();
+      this.sound.unlock();
+      this._toggleLocalCarRadio();
+    });
+
+    const specRadioBtn = document.getElementById('btn-spectate-radio');
+    specRadioBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    specRadioBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.sound.unlock();
+      this._toggleLocalCarRadio();
+    });
+
+    const rosterPopoverBtn = document.getElementById('btn-ingame-voice-roster');
+    const popover = document.getElementById('ingame-voice-popover');
+    rosterPopoverBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    rosterPopoverBtn?.addEventListener('click', (e) => {
+      if (this.editingHudLayout) return;
+      e.stopPropagation();
+      const willOpen = popover?.classList.contains('hidden');
+      popover?.classList.toggle('hidden', !willOpen);
+      rosterPopoverBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      if (willOpen) this._syncVoiceLiveUi();
+    });
+
+    document.getElementById('btn-close-ingame-voice')?.addEventListener('click', () => {
+      popover?.classList.add('hidden');
+      rosterPopoverBtn?.setAttribute('aria-expanded', 'false');
+    });
+
+    document.getElementById('btn-popover-join-voice')?.addEventListener('click', async () => {
+      this.sound.unlock();
+      if (!this.voice?.joined) {
+        if (this.voice?.pttActive) {
+          this.voice.setPttActive(false);
+        }
+        const joinPromise = this.voice?.joinVoice();
+        this._enforceAttractCarStereoGuard();
+        const res = await joinPromise;
+        this._enforceAttractCarStereoGuard();
+        if (res?.error) this._showChaosToast(`🎙️ ${res.error}`);
+      } else if ((this.settings.voiceMicMode || 'open') === 'open') {
+        this.voice.setMicMuted(!this.voice.micMuted);
+        this._enforceAttractCarStereoGuard();
+      } else {
+        this.voiceHudPointers?.clear();
+        this.spectateVoicePointers?.clear();
+        document.getElementById('btn-hud-voice')?.classList.remove('pressed');
+        document.getElementById('btn-spectate-voice')?.classList.remove('pressed');
+        this.voice.leaveVoice();
+        if (this.voice.pttActive) {
+          this.voice.setPttActive(false);
+        }
+        this._enforceAttractCarStereoGuard();
+      }
+      this._syncVoiceLiveUi();
+    });
+
+    document.getElementById('btn-popover-car-radio')?.addEventListener('click', () => {
+      this.sound.unlock();
+      this._toggleLocalCarRadio();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!popover || popover.classList.contains('hidden')) return;
+      if (popover.contains(e.target) || rosterPopoverBtn?.contains(e.target)) return;
+      popover.classList.add('hidden');
+      rosterPopoverBtn?.setAttribute('aria-expanded', 'false');
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Escape' && popover && !popover.classList.contains('hidden')) {
+        popover.classList.add('hidden');
+        rosterPopoverBtn?.setAttribute('aria-expanded', 'false');
+      }
+    });
+
+    const delegatePeerMute = (containerId) => {
+      document.getElementById(containerId)?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-mute-peer-id]');
+        if (!btn) return;
+        e.stopPropagation();
+        this._togglePeerMute(btn.dataset.mutePeerId);
+      });
+    };
+    delegatePeerMute('lobby-roster');
+    delegatePeerMute('voice-settings-peers');
+    delegatePeerMute('ingame-voice-peers');
+
+    // Settings Modal -> Audio & Voice tab controls
+    document.getElementById('btn-settings-join-voice')?.addEventListener('click', async () => {
+      this.sound.unlock();
+      if (this.voice?.joined) {
+        this.voiceHudPointers?.clear();
+        this.spectateVoicePointers?.clear();
+        document.getElementById('btn-hud-voice')?.classList.remove('pressed');
+        document.getElementById('btn-spectate-voice')?.classList.remove('pressed');
+        this.voice.leaveVoice();
+        if (this.voice.pttActive) {
+          this.voice.setPttActive(false);
+        }
+        this._enforceAttractCarStereoGuard();
+      } else {
+        if (this.voice?.pttActive) {
+          this.voice.setPttActive(false);
+        }
+        const joinPromise = this.voice?.joinVoice();
+        this._enforceAttractCarStereoGuard();
+        await joinPromise;
+        this._enforceAttractCarStereoGuard();
+      }
+      this._syncVoiceLiveUi();
+    });
+
+    document.getElementById('btn-settings-mic-mute')?.addEventListener('click', () => {
+      if (!this.voice?.joined) return;
+      this.voice.setMicMuted(!this.voice.micMuted);
+      this._enforceAttractCarStereoGuard();
+      this._syncVoiceLiveUi();
+    });
+
+    document.getElementById('settings-mic-mode-btns')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-mic-mode]');
+      if (!btn) return;
+      const mode = btn.dataset.micMode === 'ptt' ? 'ptt' : 'open';
+      this.settings.voiceMicMode = mode;
+      saveSettings(this.settings);
+      this.voice?.setMicMode(mode);
+      if (mode === 'ptt' && this.voice?.micMuted) {
+        this.voice.setMicMuted(false);
+      }
+      this._enforceAttractCarStereoGuard();
+      this._syncVoiceAndStereoUi();
+    });
+
+    document.getElementById('btn-settings-jump-keybinds')?.addEventListener('click', () => {
+      this._setSettingsTab('keyboard');
+    });
+
+    const voiceVolRng = document.getElementById('rng-voice-vol');
+    voiceVolRng?.addEventListener('input', () => {
+      const v = clampNum(voiceVolRng.value, 0, 1, 0.9);
+      this.settings.voiceVolume = Number(v.toFixed(2));
+      const lbl = document.getElementById('val-voice-vol');
+      if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+      this.voice?.setVoiceVolume(v);
+      this._enforceAttractCarStereoGuard();
+      saveSettings(this.settings);
+    });
+
+    const carFileEl = document.getElementById('inp-car-stereo-file');
+    if (carFileEl) {
+      carFileEl.accept = MEDIA_FILE_ACCEPT;
+      carFileEl.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const statusEl = document.getElementById('car-stereo-status');
+        const errEl = document.getElementById('car-stereo-error');
+        if (errEl) {
+          errEl.textContent = '';
+          errEl.classList.add('hidden');
+        }
+        if (statusEl) {
+          statusEl.textContent = 'Preparing Car Stereo track...';
+          statusEl.classList.remove('hidden');
+        }
+        this.sound.unlock();
+        try {
+          const meta = await this.sound.setCarStereoTrack(file, {
+            onStatus: (msg) => {
+              if (statusEl) {
+                statusEl.textContent = msg;
+                statusEl.classList.remove('hidden');
+              }
+            },
+          });
+          this.settings.carStereoEnabled = true;
+          saveSettings(this.settings);
+          const settingsVisible = !document.getElementById('settings-modal')?.classList.contains('hidden');
+          if (this.mode === 'attract' || this.mode === 'gameover') {
+            this._carStereoPreviewActive = settingsVisible;
+          }
+          this.voice?.setCarRadioEnabled(true);
+          this.voice?.syncCarStereoTrack({ force: true });
+          this._enforceAttractCarStereoGuard();
+          if (statusEl) {
+            statusEl.textContent = `🎵 Loaded: ${meta?.name || file.name}`;
+            statusEl.classList.remove('hidden');
+          }
+        } catch (err) {
+          if (statusEl) statusEl.classList.add('hidden');
+          if (errEl) {
+            errEl.textContent = err?.message || 'Could not extract audio from that file.';
+            errEl.classList.remove('hidden');
+          }
+        } finally {
+          e.target.value = '';
+          this._enforceAttractCarStereoGuard();
+          this._syncVoiceLiveUi();
+        }
+      });
+    }
+
+    document.getElementById('btn-settings-car-radio')?.addEventListener('click', () => {
+      this.sound.unlock();
+      this._toggleLocalCarRadio();
+    });
+
+    document.getElementById('btn-clear-car-stereo')?.addEventListener('click', async () => {
+      this._carStereoPreviewActive = false;
+      await this.sound.clearCarStereoTrack();
+      this.voice?.syncCarStereoTrack({ force: true });
+      this._enforceAttractCarStereoGuard();
+      const statusEl = document.getElementById('car-stereo-status');
+      const errEl = document.getElementById('car-stereo-error');
+      if (statusEl) {
+        statusEl.textContent = '';
+        statusEl.classList.add('hidden');
+      }
+      if (errEl) {
+        errEl.textContent = '';
+        errEl.classList.add('hidden');
+      }
+      this._syncVoiceLiveUi();
+    });
+
+    const stereoVolRng = document.getElementById('rng-car-stereo-vol');
+    stereoVolRng?.addEventListener('input', () => {
+      const v = clampNum(stereoVolRng.value, 0, 1, 0.7);
+      this.settings.carStereoVolume = Number(v.toFixed(2));
+      const lbl = document.getElementById('val-car-stereo-vol');
+      if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+      this.voice?.setCarStereoVolume(v);
+      this._enforceAttractCarStereoGuard();
+      saveSettings(this.settings);
+    });
+  }
+
+  _syncVoiceAndStereoUi() {
+    const s = this.settings || {};
+    const guestWorldLocked = this._isGuestWorldLocked();
+    const worldLockSuffix = guestWorldLocked ? ' 🔒' : '';
+    const vMode = VALID_VOICE_MODES.includes(s.voiceMode) ? s.voiceMode : 'off';
+    const bProx = VOICE_PROXIMITY_BOUNDS;
+    const proxM = Math.round(clampNum(s.voiceProximityMeters, bProx.min, bProx.max, bProx.default));
+    const openSpec = Boolean(s.allowOpenSpectatorVoice);
+    const allowStereo = s.allowCarStereo !== false;
+
+    // World Modal Voice & Car Stereo controls
+    document.getElementById('world-voice-mode-btns')?.classList.toggle('locked-ctrl', guestWorldLocked);
+    document.querySelectorAll('#world-voice-mode-btns [data-world-vmode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.worldVmode === vMode);
+      btn.disabled = guestWorldLocked;
+    });
+    const wProxRng = document.getElementById('rng-world-voice-prox');
+    const wProxLbl = document.getElementById('val-world-voice-prox');
+    if (wProxRng) {
+      wProxRng.value = String(proxM);
+      wProxRng.disabled = guestWorldLocked;
+    }
+    if (wProxLbl) wProxLbl.textContent = `${proxM}m${worldLockSuffix}`;
+
+    const chkOpenSpec = document.getElementById('chk-world-open-spec-voice');
+    if (chkOpenSpec) {
+      chkOpenSpec.checked = openSpec;
+      chkOpenSpec.disabled = guestWorldLocked;
+      const wrap = chkOpenSpec.closest('.instant-reload-switch');
+      wrap?.classList.toggle('is-on', openSpec);
+      wrap?.classList.toggle('is-disabled', guestWorldLocked);
+    }
+    const lblOpenSpec = document.getElementById('lbl-world-open-spec-voice');
+    if (lblOpenSpec) {
+      lblOpenSpec.textContent = openSpec
+        ? `ON — Spectators can talk to everyone${worldLockSuffix}`
+        : `OFF — Spectators talk only to other spectators${worldLockSuffix}`;
+    }
+
+    const chkAllowStereo = document.getElementById('chk-world-allow-car-stereo');
+    if (chkAllowStereo) {
+      chkAllowStereo.checked = allowStereo;
+      chkAllowStereo.disabled = guestWorldLocked;
+      const wrap = chkAllowStereo.closest('.instant-reload-switch');
+      wrap?.classList.toggle('is-on', allowStereo);
+      wrap?.classList.toggle('is-disabled', guestWorldLocked);
+    }
+    const lblAllowStereo = document.getElementById('lbl-world-allow-car-stereo');
+    if (lblAllowStereo) {
+      lblAllowStereo.textContent = allowStereo
+        ? `ON — Cars play 3D proximity music nearby${worldLockSuffix}`
+        : `OFF — Car Stereo Music disabled by Host${worldLockSuffix}`;
+    }
+
+    // Personal Voice & Stereo Settings sliders / segmented toggles
+    const micMode = s.voiceMicMode === 'ptt' ? 'ptt' : 'open';
+    document.querySelectorAll('#settings-mic-mode-btns [data-mic-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.micMode === micMode);
+    });
+
+    const vVol = clampNum(s.voiceVolume, 0, 1, 0.9);
+    const vVolRng = document.getElementById('rng-voice-vol');
+    const vVolLbl = document.getElementById('val-voice-vol');
+    if (vVolRng) vVolRng.value = String(vVol);
+    if (vVolLbl) vVolLbl.textContent = `${Math.round(vVol * 100)}%`;
+
+    const sVol = clampNum(s.carStereoVolume, 0, 1, 0.7);
+    const sVolRng = document.getElementById('rng-car-stereo-vol');
+    const sVolLbl = document.getElementById('val-car-stereo-vol');
+    if (sVolRng) sVolRng.value = String(sVol);
+    if (sVolLbl) sVolLbl.textContent = `${Math.round(sVol * 100)}%`;
+
+    this._syncVoiceLiveUi();
+  }
+
+  _buildPeerVoiceBadgesHtml(peerId, isMe, snap) {
+    const pid = String(peerId || '');
+    const ps = isMe
+      ? {
+          joined: Boolean(snap?.joined),
+          micMuted: !snap?.effectiveMicTx,
+          speaking: Boolean(snap?.speaking),
+          carStereoActive: Boolean(this.sound.getCarStereoInfo?.()?.playing),
+        }
+      : snap?.peerStates?.[pid] || null;
+    const mutedByMe = !isMe && Boolean(this.voice?.isPeerMuted?.(pid));
+    const chips = [];
+    if (mutedByMe) {
+      chips.push('<span class="roster-badge is-muted">🔇 Muted by You</span>');
+    } else if (ps?.speaking) {
+      chips.push('<span class="roster-badge is-speaking">🗣️ Speaking</span>');
+    } else if (ps?.joined) {
+      chips.push(
+        ps.micMuted
+          ? '<span class="roster-badge is-muted">🔇 Mic Muted</span>'
+          : '<span class="roster-badge is-joined">🎙️ Voice ON</span>'
+      );
+    }
+    if (ps?.carStereoActive && !mutedByMe) {
+      chips.push('<span class="roster-badge is-stereo">🎵 Stereo</span>');
+    }
+    return chips.join('');
+  }
+
+  _syncVoiceLiveUi() {
+    const snap = this.voice?.getUiSnapshot?.() || {
+      joined: false,
+      micSupported: true,
+      micError: null,
+      micMuted: false,
+      effectiveMicTx: false,
+      micMode: this.settings.voiceMicMode === 'ptt' ? 'ptt' : 'open',
+      pttActive: false,
+      speaking: false,
+      carRadioEnabled: this.settings.carStereoEnabled !== false,
+      peerStates: {},
+      activePeerCount: 0,
+    };
+    const radioOn = this.settings.carStereoEnabled !== false;
+    const hostAllowsStereo = this.settings.allowCarStereo !== false;
+    const stereoInfo = this.sound.getCarStereoInfo?.() || { hasTrack: false };
+    const isPtt = snap.micMode === 'ptt';
+
+    // 1. HUD Voice Button
+    const hudVoiceBtn = document.getElementById('btn-hud-voice');
+    const hudVoiceIcon = document.getElementById('hud-voice-icon');
+    const hudVoiceLbl = document.getElementById('hud-voice-label');
+    if (hudVoiceBtn && hudVoiceIcon && hudVoiceLbl) {
+      hudVoiceBtn.classList.toggle('is-joined', snap.joined);
+      hudVoiceBtn.classList.toggle('is-speaking', Boolean(snap.speaking && snap.effectiveMicTx));
+      hudVoiceBtn.classList.toggle('is-ptt-live', Boolean(snap.joined && isPtt && snap.pttActive && !snap.micMuted));
+      hudVoiceBtn.classList.toggle('is-muted', Boolean(snap.joined && !snap.effectiveMicTx && !isPtt) || Boolean(snap.joined && snap.micMuted));
+      if (!snap.joined) {
+        hudVoiceIcon.textContent = '🎙️';
+        hudVoiceLbl.textContent = 'JOIN';
+      } else if (snap.micMuted) {
+        hudVoiceIcon.textContent = '🔇';
+        hudVoiceLbl.textContent = 'MUTED';
+      } else if (isPtt) {
+        hudVoiceIcon.textContent = snap.pttActive ? '📢' : '🎙️';
+        hudVoiceLbl.textContent = snap.pttActive ? 'TALKING' : 'HOLD PTT';
+      } else {
+        hudVoiceIcon.textContent = '🎙️';
+        hudVoiceLbl.textContent = snap.speaking ? 'LIVE' : 'MIC ON';
+      }
+    }
+
+    // 2. HUD Car Radio Button
+    const hudRadioBtn = document.getElementById('btn-hud-car-radio');
+    const hudRadioLbl = document.getElementById('hud-radio-label');
+    if (hudRadioBtn && hudRadioLbl) {
+      const effectiveRadioOn = radioOn && hostAllowsStereo;
+      hudRadioBtn.classList.toggle('is-radio-on', effectiveRadioOn);
+      hudRadioBtn.classList.toggle('is-radio-off', !effectiveRadioOn);
+      hudRadioLbl.textContent = !hostAllowsStereo ? 'BLOCKED' : radioOn ? 'RADIO ON' : 'RADIO OFF';
+    }
+
+    // 3. Spectator Bar Voice & Radio Buttons
+    const specVoiceBtn = document.getElementById('btn-spectate-voice');
+    if (specVoiceBtn) {
+      specVoiceBtn.textContent = !snap.joined
+        ? '🎙️ Join Voice'
+        : snap.micMuted
+          ? (isPtt ? '🔇 MUTED' : '🔇 Unmute Mic')
+          : isPtt
+            ? (snap.pttActive ? '📢 Talking...' : '📢 Hold PTT')
+            : '🎙️ Mute Mic';
+      specVoiceBtn.classList.toggle('gold', !snap.joined || Boolean(snap.pttActive && !snap.micMuted));
+      specVoiceBtn.classList.toggle('red', Boolean(snap.joined && snap.micMuted));
+      specVoiceBtn.classList.toggle('cyan', Boolean(snap.joined && !snap.micMuted && !isPtt));
+    }
+    const specRadioBtn = document.getElementById('btn-spectate-radio');
+    if (specRadioBtn) {
+      specRadioBtn.textContent = !hostAllowsStereo ? '🔇 Radio Off' : radioOn ? '📻 Radio: ON' : '🔇 Radio: OFF';
+    }
+
+    // 4. In-Game Quick Voice Roster Button & Popover
+    const inParty = Boolean(this.net?.roomCode);
+    const rosterBtn = document.getElementById('btn-ingame-voice-roster');
+    if (rosterBtn) {
+      rosterBtn.classList.toggle('hidden', !inParty);
+      rosterBtn.classList.toggle('is-joined', snap.joined);
+      rosterBtn.classList.toggle('is-speaking', Boolean(snap.speaking));
+    }
+
+    // 5. Settings -> Audio & Voice controls
+    const settingsModal = document.getElementById('settings-modal');
+    if (settingsModal && !settingsModal.classList.contains('hidden')) {
+      const joinBtn = document.getElementById('btn-settings-join-voice');
+      const muteBtn = document.getElementById('btn-settings-mic-mute');
+      const statusPill = document.getElementById('settings-voice-status');
+      const meterFill = document.getElementById('voice-speaking-meter-fill');
+      const tipEl = document.getElementById('settings-voice-tip');
+
+      if (joinBtn) {
+        joinBtn.textContent = snap.joined ? '⏹ Leave Voice' : '🎙️ Join Voice / Enable Mic';
+        joinBtn.classList.toggle('gold', !snap.joined);
+        joinBtn.classList.toggle('dark', snap.joined);
+      }
+      if (muteBtn) {
+        muteBtn.disabled = !snap.joined;
+        muteBtn.textContent = snap.micMuted ? '🎙️ Unmute Mic' : '🔇 Mute Mic';
+        muteBtn.classList.toggle('red', Boolean(snap.joined && snap.micMuted));
+      }
+      if (statusPill) {
+        statusPill.classList.remove('is-live', 'is-speaking', 'is-muted');
+        if (!snap.joined) {
+          statusPill.textContent = 'Not Joined';
+        } else if (snap.speaking && snap.effectiveMicTx) {
+          statusPill.textContent = 'Speaking';
+          statusPill.classList.add('is-speaking');
+        } else if (!snap.effectiveMicTx) {
+          statusPill.textContent = snap.micMuted ? 'Mic Muted' : isPtt ? 'PTT Standby' : 'Mic Muted';
+          statusPill.classList.add('is-muted');
+        } else {
+          statusPill.textContent = `Live (${snap.activePeerCount} peers)`;
+          statusPill.classList.add('is-live');
+        }
+      }
+      if (meterFill) {
+        const pct = !snap.joined || !snap.effectiveMicTx ? 0 : snap.speaking ? 88 : 16;
+        meterFill.style.width = `${pct}%`;
+      }
+      if (tipEl) {
+        const tipMsg =
+          snap.micError ||
+          (!snap.micSupported
+            ? 'Live mic requires HTTPS or localhost — you can still listen & play Car Stereo.'
+            : '');
+        tipEl.textContent = tipMsg;
+        tipEl.classList.toggle('hidden', !tipMsg);
+        tipEl.classList.toggle('is-warn', Boolean(tipMsg));
+      }
+
+      const trackBadge = document.getElementById('car-stereo-track-badge');
+      const radioBtn = document.getElementById('btn-settings-car-radio');
+      const clearBtn = document.getElementById('btn-clear-car-stereo');
+      if (trackBadge) {
+        trackBadge.textContent = stereoInfo.hasTrack ? (stereoInfo.name || 'Track Ready') : 'No Track';
+        trackBadge.classList.toggle('is-live', Boolean(stereoInfo.hasTrack && radioOn));
+      }
+      if (radioBtn) {
+        radioBtn.textContent = !hostAllowsStereo
+          ? '🔇 Host Disabled'
+          : radioOn
+            ? '📻 Car Radio: ON'
+            : '🔇 Car Radio: OFF';
+        radioBtn.classList.toggle('gold', Boolean(radioOn && hostAllowsStereo));
+        radioBtn.classList.toggle('dark', !radioOn || !hostAllowsStereo);
+      }
+      if (clearBtn) {
+        clearBtn.disabled = !stereoInfo.hasTrack;
+      }
+
+      this._renderPeerMuteList('voice-settings-peers', snap, 'No party friends connected yet. Join a Party Lobby to mute individual friends.');
+    }
+
+    // 6. In-game Voice Popover (when visible)
+    const popover = document.getElementById('ingame-voice-popover');
+    if (popover && !popover.classList.contains('hidden')) {
+      const summaryEl = document.getElementById('ingame-voice-summary');
+      const joinPopBtn = document.getElementById('btn-popover-join-voice');
+      const radioPopBtn = document.getElementById('btn-popover-car-radio');
+      const vMode = VALID_VOICE_MODES.includes(this.settings.voiceMode) ? this.settings.voiceMode : 'off';
+      const proxM = Math.round(clampNum(this.settings.voiceProximityMeters, 20, 200, 60));
+      if (summaryEl) {
+        const modeTxt =
+          vMode === 'party'
+            ? '👥 Party Voice'
+            : vMode === 'teams'
+              ? '🛡️ Teams Voice'
+              : vMode === 'proximity'
+                ? `📍 Proximity (${proxM}m)`
+                : '🔇 Voice OFF';
+        summaryEl.textContent = `${modeTxt} · ${hostAllowsStereo ? `🎵 Stereo ${proxM}m` : '🔇 Stereo OFF'}`;
+      }
+      if (joinPopBtn) {
+        joinPopBtn.textContent = !snap.joined
+          ? '🎙️ Join Voice'
+          : isPtt
+            ? '⏹ Leave Voice'
+            : snap.micMuted
+              ? '🎙️ Unmute'
+              : '🔇 Mute Mic';
+      }
+      if (radioPopBtn) {
+        radioPopBtn.textContent = radioOn ? '📻 Radio: ON' : '🔇 Radio: OFF';
+      }
+      this._renderPeerMuteList('ingame-voice-peers', snap, 'Waiting for other party players...');
+    }
+
+    // 7. Update Lobby Roster badges/mute buttons in-place when Lobby Modal is open
+    const lobbyModal = document.getElementById('lobby-modal');
+    if (lobbyModal && !lobbyModal.classList.contains('hidden') && this.net?.roomState) {
+      document.querySelectorAll('#lobby-roster [data-peer-id]').forEach((card) => {
+        const pid = card.dataset.peerId;
+        if (!pid) return;
+        const isMe = Boolean(this.net.playerId && pid === String(this.net.playerId));
+        const badgeWrap = card.querySelector('[data-roster-badges]');
+        if (badgeWrap) {
+          badgeWrap.innerHTML = this._buildPeerVoiceBadgesHtml(pid, isMe, snap);
+        }
+        const muteBtn = card.querySelector('[data-mute-peer-id]');
+        if (muteBtn) {
+          const isMutedByMe = Boolean(this.voice?.isPeerMuted?.(pid));
+          muteBtn.classList.toggle('is-muted', isMutedByMe);
+          muteBtn.textContent = isMutedByMe ? '🔇 Muted' : '🔊 Mute';
+        }
+      });
+    }
+  }
+
+  _renderPeerMuteList(containerId, snap, emptyText) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    const players = this.net?.roomState?.players || [];
+    const peers = players.filter((p) => p && p.id && p.id !== this.net?.playerId);
+    if (peers.length === 0) {
+      el.innerHTML = `<div class="card-helper">${this._escapeHtml(emptyText)}</div>`;
+      return;
+    }
+    el.innerHTML = peers
+      .map((p) => {
+        const pid = String(p.id);
+        const safePid = this._escapeHtml(pid);
+        const isMuted = Boolean(this.voice?.isPeerMuted?.(pid));
+        const ps = snap?.peerStates?.[pid];
+        const isSpeaking = Boolean(ps?.speaking && !isMuted);
+        const badges = this._buildPeerVoiceBadgesHtml(pid, false, snap) || '<span class="roster-badge">Connected</span>';
+        return `
+          <div class="voice-peer-row${isSpeaking ? ' is-speaking' : ''}">
+            <div class="voice-peer-meta">
+              <div class="voice-peer-name">${this._escapeHtml(p.name || 'Player')}</div>
+              <div class="voice-peer-badges">${badges}</div>
+            </div>
+            <button type="button" class="roster-mute-btn${isMuted ? ' is-muted' : ''}" data-mute-peer-id="${safePid}">
+              ${isMuted ? '🔇 Muted' : '🔊 Mute'}
+            </button>
+          </div>
+        `;
+      })
+      .join('');
   }
 
   _safeImgSrc(url) {

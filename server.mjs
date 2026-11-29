@@ -137,6 +137,8 @@ const TOP_SETTINGS_BOOL_KEYS = new Set([
   'destructibleBuildingsEnabled',
   'nukeKillDoubleOdds',
   'instantCopMissileReload',
+  'allowOpenSpectatorVoice',
+  'allowCarStereo',
 ]);
 const TOP_SETTINGS_COPY_KEYS = new Set([
   'biome',
@@ -148,6 +150,8 @@ const TOP_SETTINGS_COPY_KEYS = new Set([
   'sugarBoxRate',
   'gravityMult',
   'worldSeed',
+  'voiceMode',
+  'voiceProximityMeters',
 ]);
 const LOBBY_RULES_BOOL_KEYS = new Set([
   'lockStats',
@@ -158,6 +162,17 @@ const LOBBY_RULES_BOOL_KEYS = new Set([
   'shareHostSounds',
 ]);
 const ACTIVE_BUFF_KEYS = ['star', 'mega', 'boost', 'sugar', 'shrunk', 'shockwave'];
+const VALID_RTC_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'ice_batch', 'track_map']);
+const VALID_SDP_TYPES = new Set(['offer', 'answer', 'pranswer', 'rollback']);
+const VALID_TRACK_MAP_KEYS = [
+  'micStreamId',
+  'stereoStreamId',
+  'micTrackId',
+  'stereoTrackId',
+  'micMid',
+  'stereoMid',
+];
+const MAX_RTC_SIGNAL_BYTES = 32768;
 
 function isPlainObj(val) {
   if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
@@ -497,6 +512,85 @@ function sanitizeProfile(rawInput = {}, fallbackName = 'Player') {
   return out;
 }
 
+function sanitizeTrackMap(raw) {
+  if (!isPlainObj(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const key of VALID_TRACK_MAP_KEYS) {
+    if (POISON_KEYS.has(key) || !Object.hasOwn(raw, key)) continue;
+    const val = raw[key];
+    if (typeof val === 'string') {
+      const trimmed = val.trim().slice(0, 128);
+      if (trimmed.length > 0) {
+        out[key] = trimmed;
+        count++;
+      }
+    }
+  }
+  return count > 0 ? out : null;
+}
+
+function sanitizeSdpPayload(raw, signalType = null) {
+  if (!isPlainObj(raw)) return null;
+  const type = typeof raw.type === 'string' ? raw.type.trim() : '';
+  if (!VALID_SDP_TYPES.has(type)) return null;
+  if (signalType === 'offer' && type !== 'offer') return null;
+  if (signalType === 'answer' && type !== 'answer' && type !== 'pranswer') return null;
+  if (typeof raw.sdp !== 'string' || raw.sdp.length === 0 || raw.sdp.length > 24576) return null;
+  return { type, sdp: raw.sdp };
+}
+
+function sanitizeIceCandidate(raw) {
+  if (raw === null) return null;
+  if (!isPlainObj(raw) || typeof raw.candidate !== 'string') return undefined;
+  if (raw.candidate.length > 2048) return undefined;
+  const out = { candidate: raw.candidate };
+  if (typeof raw.sdpMid === 'string') {
+    out.sdpMid = raw.sdpMid.slice(0, 64);
+  } else if (raw.sdpMid === null) {
+    out.sdpMid = null;
+  }
+  if (raw.sdpMLineIndex !== undefined && raw.sdpMLineIndex !== null) {
+    const idx = finiteOr(raw.sdpMLineIndex, null);
+    if (idx === null || !Number.isInteger(idx) || idx < 0 || idx > 64) {
+      return undefined;
+    }
+    out.sdpMLineIndex = idx;
+  } else if (raw.sdpMLineIndex === null) {
+    out.sdpMLineIndex = null;
+  }
+  if (typeof raw.usernameFragment === 'string') {
+    out.usernameFragment = raw.usernameFragment.slice(0, 128);
+  } else if (raw.usernameFragment === null) {
+    out.usernameFragment = null;
+  }
+  return out;
+}
+
+function sanitizeVoiceState(raw) {
+  if (!isPlainObj(raw)) {
+    return {
+      joined: false,
+      micMuted: true,
+      speaking: false,
+      carStereoActive: false,
+      trackMap: null,
+    };
+  }
+  const joined = parseStrictBool(raw.joined) === true;
+  const micMuted = parseStrictBool(raw.micMuted) === true;
+  const speaking = joined ? parseStrictBool(raw.speaking) === true : false;
+  const carStereoActive = parseStrictBool(raw.carStereoActive) === true;
+  const trackMap = sanitizeTrackMap(raw.trackMap);
+  return {
+    joined,
+    micMuted,
+    speaking,
+    carStereoActive,
+    trackMap,
+  };
+}
+
 export function createSmashyServer() {
   const clients = new Map(); // id -> client
   const rooms = new Map();   // code -> room
@@ -537,6 +631,14 @@ export function createSmashyServer() {
         }
       }
     }
+  }
+
+  function sendToPeer(room, targetId, obj) {
+    if (!room || !targetId) return false;
+    const target = room.clients.get(targetId);
+    if (!target || target.closed || target.socket.destroyed) return false;
+    sendJson(target, obj);
+    return true;
   }
 
   function isRoomMatchActive(room) {
@@ -1296,6 +1398,7 @@ export function createSmashyServer() {
       avatarId: allowPhoto ? client.profile.avatarId || client.id : 'default_hero',
       avatarDataUrl: allowPhoto ? client.profile.avatarDataUrl || null : null,
       ready: Boolean(client.profile.ready),
+      voiceState: client.voiceState || null,
     };
   }
 
@@ -1438,6 +1541,8 @@ export function createSmashyServer() {
   function removeClientFromRoom(client) {
     client._airborneState = null;
     client._lastPos = null;
+    const hadVoiceState = Boolean(client.voiceState);
+    client.voiceState = null;
     if (!client.roomCode) return;
     const room = rooms.get(client.roomCode);
     client.roomCode = null;
@@ -1497,6 +1602,19 @@ export function createSmashyServer() {
         });
         evaluateMatchEnd(room);
       }
+    }
+
+    if (hadVoiceState) {
+      broadcastRoom(room, {
+        type: 'voice_state',
+        playerId: client.id,
+        joined: false,
+        micMuted: true,
+        speaking: false,
+        carStereoActive: false,
+        trackMap: null,
+        left: true,
+      });
     }
 
     broadcastRoomState(room);
@@ -2220,6 +2338,70 @@ export function createSmashyServer() {
         break;
       }
 
+      case 'rtc_signal': {
+        if (!client.roomCode) return;
+        const room = rooms.get(client.roomCode);
+        if (!room || !room.clients.has(client.id)) return;
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId.trim().slice(0, 64) : '';
+        if (!targetId || targetId === client.id || !room.clients.has(targetId)) return;
+        const signalType = typeof msg.signalType === 'string' ? msg.signalType : '';
+        if (!VALID_RTC_SIGNAL_TYPES.has(signalType)) return;
+        const out = {
+          type: 'rtc_signal',
+          fromId: client.id,
+          targetId,
+          signalType,
+        };
+        if (signalType === 'offer' || signalType === 'answer') {
+          const cleanSdp = sanitizeSdpPayload(msg.sdp, signalType);
+          if (!cleanSdp) return;
+          out.sdp = cleanSdp;
+          if (msg.trackMap !== undefined) {
+            const tm = sanitizeTrackMap(msg.trackMap);
+            if (tm) out.trackMap = tm;
+          }
+        } else if (signalType === 'ice') {
+          const cand = sanitizeIceCandidate(msg.candidate);
+          if (cand === undefined) return;
+          out.candidate = cand;
+        } else if (signalType === 'ice_batch') {
+          if (!Array.isArray(msg.candidates) || msg.candidates.length === 0) return;
+          const cleanList = [];
+          const maxInspect = Math.min(msg.candidates.length, 256);
+          for (let i = 0; i < maxInspect && cleanList.length < 64; i++) {
+            const cand = sanitizeIceCandidate(msg.candidates[i]);
+            if (cand !== undefined) cleanList.push(cand);
+          }
+          if (cleanList.length === 0) return;
+          out.candidates = cleanList;
+        } else if (signalType === 'track_map') {
+          const tm = sanitizeTrackMap(msg.trackMap);
+          if (!tm) return;
+          out.trackMap = tm;
+        }
+        if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_RTC_SIGNAL_BYTES) return;
+        sendToPeer(room, targetId, out);
+        break;
+      }
+
+      case 'voice_state': {
+        if (!client.roomCode) return;
+        const room = rooms.get(client.roomCode);
+        if (!room || !room.clients.has(client.id)) return;
+        const cleanVoice = sanitizeVoiceState(msg);
+        client.voiceState = cleanVoice;
+        broadcastRoom(
+          room,
+          {
+            type: 'voice_state',
+            playerId: client.id,
+            ...cleanVoice,
+          },
+          client.id
+        );
+        break;
+      }
+
       default:
         break;
     }
@@ -2462,6 +2644,7 @@ export function createSmashyServer() {
       readBuf: Buffer.alloc(0),
       fragments: [],
       fragmentBytes: 0,
+      voiceState: null,
       profile: {
         name: `Player ${num}`,
         playerRole: 'runner',

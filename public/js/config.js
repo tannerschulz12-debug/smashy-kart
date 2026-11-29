@@ -424,7 +424,8 @@ export const DEFAULT_KEYBINDS = {
   gas: ['KeyW', 'ArrowUp'],
   useItem: ['Space', 'KeyE'],
   horn: ['KeyH', 'KeyQ'],
-  cycleCamera: ['KeyC', 'KeyV'],
+  cycleCamera: ['KeyC'],
+  voicePtt: ['KeyV'],
   pause: ['Escape'],
 };
 
@@ -468,6 +469,8 @@ export const HUD_LAYOUT_PRESETS = {
     gas:        { xPct: 89, yPct: 86, scale: 1.0, opacity: 0.95 },
     useItem:    { xPct: 88, yPct: 65, scale: 1.0, opacity: 0.98 },
     horn:       { xPct: 62, yPct: 88, scale: 0.95, opacity: 0.9 },
+    voiceMute:  { xPct: 11, yPct: 50, scale: 0.9, opacity: 0.9 },
+    carRadio:   { xPct: 89, yPct: 44, scale: 0.9, opacity: 0.9 },
   },
   claw: {
     // 4-Finger Claw Setup: Brake on top-left index finger, Item on top-right index finger, thumbs steer below!
@@ -478,6 +481,8 @@ export const HUD_LAYOUT_PRESETS = {
     gas:        { xPct: 74, yPct: 84, scale: 1.0, opacity: 0.95 },
     useItem:    { xPct: 86, yPct: 26, scale: 1.08, opacity: 0.98 },
     horn:       { xPct: 28, yPct: 24, scale: 0.95, opacity: 0.88 },
+    voiceMute:  { xPct: 12, yPct: 54, scale: 0.9, opacity: 0.9 },
+    carRadio:   { xPct: 88, yPct: 54, scale: 0.9, opacity: 0.9 },
   },
   lefty: {
     // Left-handed action cluster, right-handed steering!
@@ -488,6 +493,8 @@ export const HUD_LAYOUT_PRESETS = {
     gas:        { xPct: 11, yPct: 86, scale: 1.0, opacity: 0.95 },
     useItem:    { xPct: 12, yPct: 65, scale: 1.0, opacity: 0.98 },
     horn:       { xPct: 38, yPct: 88, scale: 0.95, opacity: 0.9 },
+    voiceMute:  { xPct: 89, yPct: 50, scale: 0.9, opacity: 0.9 },
+    carRadio:   { xPct: 12, yPct: 44, scale: 0.9, opacity: 0.9 },
   },
 };
 
@@ -604,6 +611,14 @@ const RACER_VEHICLE_ID_SET = new Set(VALID_RACER_VEHICLE_IDS);
 const COP_VEHICLE_ID_SET = new Set(VALID_COP_VEHICLE_IDS);
 const VALID_BIOME_SET = new Set(Object.keys(BIOMES));
 const VALID_CHAR_MODE_SET = new Set(CHARACTER_MODES.map((m) => m.id));
+export const VALID_VOICE_MODES = Object.freeze(['off', 'party', 'teams', 'proximity']);
+export const VALID_VOICE_MODE_SET = new Set(VALID_VOICE_MODES);
+export const VOICE_PROXIMITY_BOUNDS = Object.freeze({
+  min: 20,
+  max: 200,
+  step: 5,
+  default: 60,
+});
 
 export const BUILDING_DESTRUCTION_BOUNDS = Object.freeze({
   min: 0.25,
@@ -1108,6 +1123,10 @@ export function createDefaultRoomSettings() {
     instantCopMissileReload: false,
     gravityMult: 1.0,
     worldSeed: Math.floor(100000 + Math.random() * 900000),
+    voiceMode: "off",
+    voiceProximityMeters: VOICE_PROXIMITY_BOUNDS.default,
+    allowOpenSpectatorVoice: false,
+    allowCarStereo: true,
     enabledItems,
     itemWeights: createDefaultItemWeights(),
     vehicleTuning: createDefaultVehicleTuning(),
@@ -1184,6 +1203,32 @@ export function sanitizeRoomSettingsPayload(current, patch) {
   const gravityMult = Object.hasOwn(pat, "gravityMult")
     ? clampRound(pat.gravityMult, 0.4, 1.6, curGravity, 2)
     : curGravity;
+
+  const voiceMode = VALID_VOICE_MODE_SET.has(pat.voiceMode)
+    ? pat.voiceMode
+    : (VALID_VOICE_MODE_SET.has(cur.voiceMode) ? cur.voiceMode : "off");
+  const curVoiceProx = Math.round(
+    clampRound(
+      Object.hasOwn(cur, "voiceProximityMeters") ? cur.voiceProximityMeters : undefined,
+      VOICE_PROXIMITY_BOUNDS.min,
+      VOICE_PROXIMITY_BOUNDS.max,
+      VOICE_PROXIMITY_BOUNDS.default,
+      0
+    )
+  );
+  const voiceProximityMeters = Object.hasOwn(pat, "voiceProximityMeters")
+    ? Math.round(
+        clampRound(
+          pat.voiceProximityMeters,
+          VOICE_PROXIMITY_BOUNDS.min,
+          VOICE_PROXIMITY_BOUNDS.max,
+          curVoiceProx,
+          0
+        )
+      )
+    : curVoiceProx;
+  const allowOpenSpectatorVoice = readBoolWithFallback(pat, cur, "allowOpenSpectatorVoice", false);
+  const allowCarStereo = readBoolWithFallback(pat, cur, "allowCarStereo", true);
 
   let worldSeed;
   const patSeed = Object.hasOwn(pat, "worldSeed") ? readFiniteNumber(pat.worldSeed) : null;
@@ -1306,6 +1351,10 @@ export function sanitizeRoomSettingsPayload(current, patch) {
     instantCopMissileReload,
     gravityMult,
     worldSeed,
+    voiceMode,
+    voiceProximityMeters,
+    allowOpenSpectatorVoice,
+    allowCarStereo,
     enabledItems,
     itemWeights,
     vehicleTuning,
@@ -1445,10 +1494,31 @@ export function sanitizeClientSettings(raw) {
   }
 
   const rawKeybinds = cloneKeybinds(isPlainObject(raw.keybinds) ? raw.keybinds : DEFAULT_KEYBINDS);
+  if (
+    isPlainObject(raw.keybinds) &&
+    !Object.hasOwn(raw.keybinds, "voicePtt") &&
+    Array.isArray(rawKeybinds.cycleCamera) &&
+    rawKeybinds.cycleCamera.includes("KeyV") &&
+    rawKeybinds.cycleCamera.includes("KeyC")
+  ) {
+    rawKeybinds.cycleCamera = rawKeybinds.cycleCamera.filter((c) => c !== "KeyV");
+  }
   const mergedKeybinds = {};
   for (const [act, defCodes] of Object.entries(DEFAULT_KEYBINDS)) {
     const clean = (rawKeybinds[act] || []).filter((c) => typeof c === "string" && c.length > 0);
     mergedKeybinds[act] = clean.length > 0 ? clean : [...defCodes];
+  }
+
+  const mutedPeerIds = [];
+  if (Array.isArray(raw.mutedPeerIds)) {
+    const seenMuted = new Set();
+    for (let i = 0; i < raw.mutedPeerIds.length && mutedPeerIds.length < 64; i++) {
+      const pid = typeof raw.mutedPeerIds[i] === "string" ? raw.mutedPeerIds[i].trim().slice(0, 64) : "";
+      if (pid && !seenMuted.has(pid)) {
+        seenMuted.add(pid);
+        mutedPeerIds.push(pid);
+      }
+    }
   }
 
   const roomPart = sanitizeRoomSettingsPayload(defaults, raw);
@@ -1513,6 +1583,15 @@ export function sanitizeClientSettings(raw) {
     soundVolume: clampRound(raw.soundVolume, 0, 1, defaults.soundVolume, 2),
     sfxEngineVol: clampRound(raw.sfxEngineVol, 0, 1, defaults.sfxEngineVol, 2),
     sfxActionVol: clampRound(raw.sfxActionVol, 0, 1, defaults.sfxActionVol, 2),
+    voiceMode: roomPart.voiceMode,
+    voiceProximityMeters: roomPart.voiceProximityMeters,
+    allowOpenSpectatorVoice: roomPart.allowOpenSpectatorVoice,
+    allowCarStereo: roomPart.allowCarStereo,
+    voiceMicMode: raw.voiceMicMode === "ptt" ? "ptt" : "open",
+    voiceVolume: clampRound(raw.voiceVolume, 0, 1, defaults.voiceVolume, 2),
+    carStereoEnabled: readBoolWithFallback(raw, defaults, "carStereoEnabled", true),
+    carStereoVolume: clampRound(raw.carStereoVolume, 0, 1, defaults.carStereoVolume, 2),
+    mutedPeerIds,
     hudLayoutPreset: validHudPreset,
     hudLayout: mergedHudLayout,
     keybinds: mergedKeybinds,
@@ -1551,6 +1630,10 @@ export function applyHostSettingsToClient(localSettings, hostRoomSettings, optio
     instantCopMissileReload: syncedRoom.instantCopMissileReload,
     gravityMult: syncedRoom.gravityMult,
     worldSeed: hasHostSeed ? syncedRoom.worldSeed : cleanLocal.worldSeed,
+    voiceMode: syncedRoom.voiceMode,
+    voiceProximityMeters: syncedRoom.voiceProximityMeters,
+    allowOpenSpectatorVoice: syncedRoom.allowOpenSpectatorVoice,
+    allowCarStereo: syncedRoom.allowCarStereo,
     enabledItems: syncedRoom.enabledItems,
     itemWeights: syncedRoom.itemWeights,
     abilityTuning: syncedRoom.abilityTuning,
@@ -1605,6 +1688,10 @@ export function createDefaultSettings() {
     itemBoxDensity: 1.2,         // 0.1 .. 5.0 (10% .. 500%)
     sugarBoxRate: 1.0,           // 0.0 .. 5.0 (0% .. 500%)
     gravityMult: 1.0,            // 0.6 (moon jumps) .. 1.3
+    voiceMode: "off",            // "off" | "party" | "teams" | "proximity"
+    voiceProximityMeters: VOICE_PROXIMITY_BOUNDS.default, // 20 .. 200m
+    allowOpenSpectatorVoice: false, // false = spectators talk only to spectators
+    allowCarStereo: true,        // true = distance-based 3D car stereo allowed
     // Personal Camera, Display, Controls, HUD Layout & Audio Settings (never overwritten by Host Lobby!)
     cameraMode: "smashy",        // "smashy" (angled overhead) | "chase" (behind car) | "pov" (first-person hood view)
     povFov: 78,                  // 62 .. 96 degrees in POV camera
@@ -1627,6 +1714,11 @@ export function createDefaultSettings() {
     soundVolume: 0.85,
     sfxEngineVol: 0.85,
     sfxActionVol: 1.0,
+    voiceMicMode: "open",        // "open" | "ptt"
+    voiceVolume: 0.9,            // 0.0 .. 1.0
+    carStereoEnabled: true,      // 1-tap Car Radio ON/OFF
+    carStereoVolume: 0.7,        // 0.0 .. 1.0
+    mutedPeerIds: [],            // Per-player muted IDs (persisted locally)
     hudLayoutPreset: "thumbs",   // "thumbs" | "claw" | "lefty" | "custom"
     hudLayout: cloneHudLayout("thumbs"),
     keybinds: cloneKeybinds(),

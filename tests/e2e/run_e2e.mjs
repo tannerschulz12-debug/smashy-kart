@@ -6,12 +6,18 @@ import { TIER2_TESTS } from './tier2_boundaries.mjs';
 import { TIER3_TESTS } from './tier3_combinations.mjs';
 import { TIER4_TESTS } from './tier4_scenarios.mjs';
 import { TIER5_TESTS } from './tier5_adversarial.mjs';
+import {
+  TIER1_TESTS as VS_TIER1_TESTS,
+  TIER2_TESTS as VS_TIER2_TESTS,
+  TIER3_TESTS as VS_TIER3_TESTS,
+  TIER4_TESTS as VS_TIER4_TESTS,
+} from './voice_stereo_e2e.mjs';
 
 const ALL_TIERS = new Map([
-  [1, { label: 'Tier 1: Isolated Feature Coverage', tests: TIER1_TESTS }],
-  [2, { label: 'Tier 2: Boundary, Edge & Negative Cases', tests: TIER2_TESTS }],
-  [3, { label: 'Tier 3: Cross-Feature Combinations', tests: TIER3_TESTS }],
-  [4, { label: 'Tier 4: Real-World End-to-End Scenarios', tests: TIER4_TESTS }],
+  [1, { label: 'Tier 1: Isolated Feature Coverage', tests: [...TIER1_TESTS, ...VS_TIER1_TESTS] }],
+  [2, { label: 'Tier 2: Boundary, Edge & Negative Cases', tests: [...TIER2_TESTS, ...VS_TIER2_TESTS] }],
+  [3, { label: 'Tier 3: Cross-Feature Combinations', tests: [...TIER3_TESTS, ...VS_TIER3_TESTS] }],
+  [4, { label: 'Tier 4: Real-World End-to-End Scenarios', tests: [...TIER4_TESTS, ...VS_TIER4_TESTS] }],
   [5, { label: 'Tier 5: White-Box Adversarial & Regression Hardening', tests: TIER5_TESTS }],
 ]);
 
@@ -85,7 +91,7 @@ async function main() {
     }
     const expectedTotal = Array.from(ALL_TIERS.values()).reduce((sum, entry) => sum + entry.tests.length, 0);
     console.log(`[HARNESS] Total registered tests: ${total}`);
-    process.exitCode = total === expectedTotal && total >= 134 ? 0 : 1;
+    process.exitCode = total === expectedTotal && total >= 230 ? 0 : 1;
     return;
   }
 

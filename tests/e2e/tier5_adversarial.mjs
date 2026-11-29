@@ -7565,4 +7565,967 @@ export const TIER5_TESTS = [
       });
     },
   },
+  // ==================== Phase 2 Voice/Stereo/Audio Adversarial Regressions ====================
+  {
+    id: 'T5-ADV-60',
+    tier: 5,
+    feature: 'R1+R3',
+    name: 'Voice/Stereo Autoplay Unlock (!voice.joined), DOM <audio> Attachment, & No-Track carStereoActive=false',
+    async run() {
+      const voiceMod = await import('../../public/js/voice.js');
+      const audioMod = await import('../../public/js/audio.js');
+      const { VoiceAndStereoManager } = voiceMod;
+      const { SoundManager } = audioMod;
+
+      const saved = {
+        document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+        AudioContext: Object.getOwnPropertyDescriptor(globalThis, 'AudioContext'),
+        RTCPeerConnection: Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection'),
+        MediaStream: Object.getOwnPropertyDescriptor(globalThis, 'MediaStream'),
+        navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+        URLCreate: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+        URLRevoke: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+      };
+
+      const appendedAudioEls = [];
+      const removedAudioEls = [];
+      const createdPlayStats = [];
+
+      function makeFakeDoc() {
+        return {
+          body: {
+            appendChild(el) {
+              appendedAudioEls.push(el);
+              el.parentNode = this;
+            },
+            removeChild(el) {
+              removedAudioEls.push(el);
+              el.parentNode = null;
+            },
+          },
+          createElement(tag) {
+            const el = {
+              tagName: tag.toUpperCase(),
+              style: {},
+              attributes: {},
+              controls: true,
+              autoplay: false,
+              playsInline: false,
+              muted: false,
+              paused: true,
+              playCalls: 0,
+              parentNode: null,
+              setAttribute(k, v) {
+                el.attributes[k] = v;
+              },
+              addEventListener() {},
+              removeEventListener() {},
+              pause() {
+                el.paused = true;
+              },
+              remove() {
+                if (el.parentNode) {
+                  removedAudioEls.push(el);
+                  el.parentNode = null;
+                }
+              },
+              play() {
+                el.playCalls++;
+                createdPlayStats.push(el);
+                if (el.playCalls === 1) {
+                  el.paused = true;
+                  const err = new Error('Autoplay blocked');
+                  err.name = 'NotAllowedError';
+                  return Promise.reject(err);
+                }
+                el.paused = false;
+                return Promise.resolve();
+              },
+            };
+            return el;
+          },
+        };
+      }
+
+      class FakeTrack {
+        constructor(label = 't') {
+          this.kind = 'audio';
+          this.id = 'trk_' + Math.random().toString(36).slice(2);
+          this.label = label;
+          this.enabled = true;
+        }
+        stop() {}
+      }
+      class FakeStream {
+        constructor(tracks = []) {
+          this.id = 'ms_' + Math.random().toString(36).slice(2);
+          this._tracks = tracks;
+        }
+        getTracks() {
+          return this._tracks;
+        }
+        getAudioTracks() {
+          return this._tracks;
+        }
+      }
+      class FakeCtx {
+        constructor() {
+          this.state = 'running';
+          this.currentTime = 0;
+          this.destination = { connect() {}, disconnect() {} };
+        }
+        resume() {
+          return Promise.resolve();
+        }
+        createBuffer(ch, len, sr) {
+          return { numberOfChannels: ch, length: len, sampleRate: sr, getChannelData: () => new Float32Array(len) };
+        }
+        createOscillator() { return { type: 'sine', frequency: { value: 440, setValueAtTime() {}, setTargetAtTime() {} }, connect() {}, disconnect() {}, start() {}, stop() {} }; }
+        createBiquadFilter() { return { type: 'lowpass', frequency: { value: 350, setTargetAtTime() {} }, Q: { value: 1 }, connect() {}, disconnect() {} }; }
+        createBufferSource() { return { buffer: null, loop: false, connect() {}, disconnect() {}, start() {}, stop() {} }; }
+        createGain() {
+          return { gain: { value: 1, setTargetAtTime(v) { this.value = v; }, setValueAtTime(v) { this.value = v; } }, connect() {}, disconnect() {} };
+        }
+        createStereoPanner() {
+          return { pan: { value: 0, setTargetAtTime(v) { this.value = v; } }, connect() {}, disconnect() {} };
+        }
+        createMediaStreamSource() {
+          return { connect() {}, disconnect() {} };
+        }
+        createMediaStreamDestination() {
+          return { stream: new FakeStream([new FakeTrack('stereo-tx')]) };
+        }
+      }
+      const pcList = [];
+      class FakePC {
+        constructor() {
+          this.signalingState = 'stable';
+          this.connectionState = 'new';
+          this._transceivers = [];
+          pcList.push(this);
+        }
+        addTransceiver(kind, init = {}) {
+          const sender = { track: init.track || null, replaceTrack(t) { this.track = t; return Promise.resolve(); } };
+          const tr = { mid: String(this._transceivers.length), direction: init.direction || 'recvonly', sender };
+          this._transceivers.push(tr);
+          return tr;
+        }
+        getTransceivers() { return this._transceivers; }
+        createOffer() { return Promise.resolve({ type: 'offer', sdp: 'v=0\r\n' }); }
+        setLocalDescription(d) { this.localDescription = d; this.signalingState = 'have-local-offer'; return Promise.resolve(); }
+        close() { this.signalingState = 'closed'; }
+      }
+
+      let SmashyKartApp = null;
+      await withRealMainAppHarness(async ({ app }) => {
+        SmashyKartApp = app.constructor;
+      });
+
+      try {
+        Object.defineProperty(globalThis, 'document', { value: makeFakeDoc(), configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'AudioContext', { value: FakeCtx, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'RTCPeerConnection', { value: FakePC, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'MediaStream', { value: FakeStream, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'node' }, configurable: true, writable: true });
+        Object.defineProperty(URL, 'createObjectURL', { value: () => 'blob:fake', configurable: true, writable: true });
+        Object.defineProperty(URL, 'revokeObjectURL', { value: () => {}, configurable: true, writable: true });
+
+        const sm = new SoundManager(0.8);
+        sm.unlock();
+        assert.equal(sm.getCarStereoInfo().hasTrack, false);
+
+        const sentVoice = [];
+        const mp = {
+          playerId: 'p_a',
+          on: () => () => {},
+          sendRtcSignal() {},
+          sendVoiceState(p) { sentVoice.push(p); },
+          getVoicePeerStates() { return new Map(); },
+        };
+        const mgr = new VoiceAndStereoManager({ soundManager: sm, multiplayer: mp });
+        try {
+          mgr.syncCarStereoTrack({ force: false });
+          mgr.syncRoomMembers({
+            localId: 'p_a',
+            players: [{ id: 'p_a' }, { id: 'p_b' }],
+            roomSettings: { voiceMode: 'party', voiceProximityMeters: 60, allowCarStereo: true },
+          });
+          mgr._broadcastVoiceStateIfChanged(true);
+          assert.equal(sentVoice.at(-1).carStereoActive, false, 'No uploaded track must broadcast carStereoActive=false');
+          assert.equal(pcList[0].getTransceivers()[1].direction, 'recvonly', 'Stereo transceiver must stay recvonly without uploaded track');
+
+          // Now load a valid Car Stereo record directly and sync -> carStereoActive flips true
+          sm.carStereoRecord = { id: 'active', blob: new Blob([new Uint8Array(64)], { type: 'audio/wav' }), name: 'track.wav', mimeType: 'audio/wav', isVideo: false, size: 64 };
+          mgr.syncCarStereoTrack({ force: false });
+          assert.equal(sentVoice.at(-1).carStereoActive, true, 'Uploaded track must flip carStereoActive=true in voice_state');
+          await sm.clearCarStereoTrack();
+          mgr.syncCarStereoTrack({ force: false });
+          assert.equal(sentVoice.at(-1).carStereoActive, false, 'clearCarStereoTrack + syncCarStereoTrack must flip carStereoActive=false');
+
+          // Listen-only (!joined) remote track creates visible-layout DOM-appended <audio> without display:none
+          assert.equal(mgr.joined, false);
+          const remoteStream = new FakeStream([new FakeTrack('remote-stereo')]);
+          pcList[0].ontrack({ track: remoteStream.getAudioTracks()[0], streams: [remoteStream], transceiver: { mid: '1' } });
+          await new Promise((r) => setTimeout(r, 10));
+          const audioEl = appendedAudioEls.find((e) => e.srcObject === remoteStream);
+          assert.ok(audioEl, 'Remote <audio> element must be appended to document.body');
+          assert.notEqual(audioEl.style.display, 'none', 'Remote <audio> must not use display: none');
+          assert.equal(audioEl.controls, false);
+          assert.equal(audioEl.attributes['aria-hidden'], 'true');
+          assert.equal(audioEl.playCalls, 1);
+          assert.equal(audioEl.paused, true);
+
+          // Simulate real SmashyKartApp._bindGlobalAudioUnlock firing when voice.joined === false
+          let retriedWhileNotJoined = false;
+          const winListeners = new Map();
+          const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+          try {
+            Object.defineProperty(globalThis, 'window', {
+              value: {
+                addEventListener(ev, fn) {
+                  if (!winListeners.has(ev)) winListeners.set(ev, []);
+                  winListeners.get(ev).push(fn);
+                },
+              },
+              configurable: true,
+              writable: true,
+            });
+            SmashyKartApp.prototype._bindGlobalAudioUnlock.call({
+              sound: { unlock() {} },
+              voice: {
+                joined: false,
+                _retryBlockedAudioElements() {
+                  retriedWhileNotJoined = true;
+                  mgr._retryBlockedAudioElements();
+                },
+              },
+            });
+            winListeners.get('pointerdown')[0]();
+            assert.equal(retriedWhileNotJoined, true, 'Global unlock must retry blocked audio elements even when !voice.joined');
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(audioEl.playCalls, 2, 'Blocked paused <audio> must be retried on tap');
+            assert.equal(audioEl.paused, false);
+            // Subsequent tap must NOT re-trigger play() on already-playing audioEl
+            winListeners.get('click')[0]();
+            assert.equal(audioEl.playCalls, 2, 'Already-playing <audio> (paused===false) must not re-call play() on tap');
+          } finally {
+            if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+            else delete globalThis.window;
+          }
+
+          mgr.destroy();
+          assert.equal(removedAudioEls.includes(audioEl), true, 'destroy() must remove remote <audio> from document.body');
+        } finally {
+          mgr.destroy();
+        }
+      } finally {
+        for (const [k, d] of [
+          ['document', saved.document],
+          ['AudioContext', saved.AudioContext],
+          ['RTCPeerConnection', saved.RTCPeerConnection],
+          ['MediaStream', saved.MediaStream],
+          ['navigator', saved.navigator],
+        ]) {
+          if (d) Object.defineProperty(globalThis, k, d);
+          else delete globalThis[k];
+        }
+        if (saved.URLCreate) Object.defineProperty(URL, 'createObjectURL', saved.URLCreate);
+        else delete URL.createObjectURL;
+        if (saved.URLRevoke) Object.defineProperty(URL, 'revokeObjectURL', saved.URLRevoke);
+        else delete URL.revokeObjectURL;
+      }
+    },
+  },
+  {
+    id: 'T5-ADV-61',
+    tier: 5,
+    feature: 'R1+R3',
+    name: 'Party Lobby Car Stereo Guard (mode=attract + roomCode + return_to_lobby) & Lobby teams/proximity Routing',
+    async run() {
+      await withRealMainAppHarness(async ({ app }) => {
+        const stereoPlaybackCalls = [];
+        app.sound.getCarStereoInfo = () => ({ hasTrack: true, playing: false });
+        app.sound.setCarStereoPlayback = (opts) => {
+          stereoPlaybackCalls.push({ ...opts, mode: app.mode, roomCode: app.net.roomCode });
+        };
+
+        const spatialCalls = [];
+        const origUpdateSpatial = app.voice.updateSpatialAudio.bind(app.voice);
+        app.voice.updateSpatialAudio = (args) => {
+          spatialCalls.push(args);
+          return origUpdateSpatial(args);
+        };
+
+        // Setup Party Lobby state (mode=attract, roomCode set, 2 peers: cop2 + racer)
+        app.mode = 'attract';
+        app.settings.playerRole = 'cop';
+        app.settings.carStereoEnabled = true;
+        app.settings.voiceMode = 'teams';
+        app.settings.allowCarStereo = true;
+        app.net.playerId = 'p_me';
+        app.net.roomCode = 'ABCD';
+        app.net.roomState = {
+          code: 'ABCD',
+          hostId: 'p_me',
+          settings: { voiceMode: 'teams', voiceProximityMeters: 60, allowCarStereo: true },
+          players: [
+            { id: 'p_me', name: 'Me', playerRole: 'cop' },
+            { id: 'p_cop2', name: 'Cop2', playerRole: 'cop' },
+            { id: 'p_racer', name: 'Racer', playerRole: 'runner' },
+          ],
+        };
+        app.sim.remotePlayers = [];
+
+        app.voice._stereoTrack = { id: 'st', kind: 'audio' };
+        app.voice.syncRoomMembers({
+          localId: 'p_me',
+          players: app.net.roomState.players,
+          roomSettings: app.net.roomState.settings,
+        });
+
+        // Attach fake mic & stereo gain slots to both peers so we can inspect computed gains
+        const attachFakeSlots = (pid) => {
+          const peer = app.voice.peers.get(pid);
+          assert.ok(peer, 'Missing peer ' + pid);
+          peer.remoteTracks.mic = { kind: 'mic', gainNode: { gain: { value: -1 } }, pannerNode: { pan: { value: 99 } } };
+          peer.remoteTracks.stereo = { kind: 'stereo', gainNode: { gain: { value: -1 } }, pannerNode: { pan: { value: 99 } } };
+          return peer;
+        };
+        const copPeer = attachFakeSlots('p_cop2');
+        const racerPeer = attachFakeSlots('p_racer');
+
+        // 1. Render frame in Party Lobby (teams mode)
+        app._renderFrame(0.016);
+        assert.equal(stereoPlaybackCalls.some((c) => c.active === true), false, 'Car Stereo must NOT start playing in Party Lobby');
+        assert.equal(app.voice._isLocalStereoTxActive(), false, 'Car Stereo TX must be inactive in Party Lobby');
+        assert.ok(copPeer.remoteTracks.mic.gainNode.gain.value > 0, 'Cop-to-Cop must hear each other in Party Lobby teams mode');
+        assert.equal(racerPeer.remoteTracks.mic.gainNode.gain.value, 0, 'Cop-to-Racer must stay muted in Party Lobby teams mode');
+        assert.equal(copPeer.remoteTracks.stereo.gainNode.gain.value, 0, 'Remote Car Stereo must stay muted in Party Lobby');
+        assert.equal(racerPeer.remoteTracks.stereo.gainNode.gain.value, 0, 'Remote Car Stereo must stay muted in Party Lobby');
+
+        // 2. Switch Lobby to proximity mode -> voices audible at full gain 1 * voiceScale, Car Stereo still 0
+        app.net.roomState.settings.voiceMode = 'proximity';
+        app.settings.voiceMode = 'proximity';
+        app._renderFrame(0.016);
+        assert.ok(copPeer.remoteTracks.mic.gainNode.gain.value > 0, 'Lobby proximity voice must be audible without driving positions');
+        assert.ok(racerPeer.remoteTracks.mic.gainNode.gain.value > 0, 'Lobby proximity voice must make all peers audible');
+        assert.equal(copPeer.remoteTracks.stereo.gainNode.gain.value, 0, 'Remote Car Stereo must stay 0 in Lobby proximity mode');
+
+        // 3. Settings preview in Party Lobby plays locally with transmitGain=0, and stops when closed
+        app._carStereoPreviewActive = true;
+        app._enforceAttractCarStereoGuard();
+        const previewCall = stereoPlaybackCalls.at(-1);
+        assert.equal(previewCall.active, true);
+        assert.equal(previewCall.transmitGain, 0, 'Settings preview in Lobby must keep transmitGain=0');
+        assert.equal(app.voice._isLocalStereoTxActive(), false, 'Settings preview in Lobby must keep Car Stereo TX inactive');
+        app._stopAttractCarStereoPreviewIfIdle();
+        assert.equal(stereoPlaybackCalls.at(-1).active, false, 'Closing Settings preview in Lobby must stop Car Stereo');
+
+        // 4. Driving -> return_to_lobby must stop Car Stereo and keep it paused in Lobby
+        app.mode = 'playing_party';
+        app._renderFrame(0.016);
+        assert.equal(stereoPlaybackCalls.at(-1).active, true, 'Car Stereo should play while driving');
+        app.net._emit('return_to_lobby', {});
+        assert.equal(app.mode, 'attract');
+        assert.equal(stereoPlaybackCalls.at(-1).active, false, 'return_to_lobby must stop Car Stereo playback');
+        app._renderFrame(0.016);
+        assert.equal(stereoPlaybackCalls.at(-1).active, false, 'Car Stereo must stay paused after return_to_lobby');
+      });
+    },
+  },
+  {
+    id: 'T5-ADV-62',
+    tier: 5,
+    feature: 'R2',
+    name: 'GameOver Clears Spectating PTT Hold (#btn-spectate-voice) & Shared voicePtt Keybind Fires Independently',
+    async run() {
+      await withRealMainAppHarness(async ({ app, doc, win }) => {
+        app.voice.joined = true;
+        app.voice.micMode = 'ptt';
+        app.settings.voiceMicMode = 'ptt';
+        app.mode = 'spectating';
+
+        const specBtn = doc.getElementById('btn-spectate-voice');
+        specBtn.dispatchEvent({
+          type: 'pointerdown',
+          pointerId: 7,
+          stopPropagation() {},
+          preventDefault() {},
+        });
+        assert.equal(app.spectateVoicePointers.size, 1);
+        assert.equal(app.voice.pttActive, true);
+
+        app._showGameOverModal({ isParty: true, winnerId: 'p2', winnerName: 'Winner', standings: [] });
+        assert.equal(app.spectateVoicePointers.size, 0, '_showGameOverModal must clear spectateVoicePointers');
+        assert.equal(app.voice.pttActive, false, '_showGameOverModal must clear voice.pttActive');
+        assert.equal(specBtn.classList.contains('pressed'), false);
+
+        // Test independent voicePtt keybind when sharing key with horn
+        app.mode = 'playing_party';
+        app.touchHornQueued = false;
+        app.settings.keybinds.horn = ['KeyH'];
+        app.settings.keybinds.voicePtt = ['KeyH'];
+        win.dispatchEvent({ type: 'keydown', code: 'KeyH', repeat: false, preventDefault() {} });
+        assert.equal(app.touchHornQueued, true, 'Horn must still trigger on shared KeyH');
+        assert.equal(app.voice.pttActive, true, 'voicePtt must ALSO trigger independently on shared KeyH');
+        win.dispatchEvent({ type: 'keyup', code: 'KeyH' });
+        assert.equal(app.voice.pttActive, false, 'voicePtt must release cleanly on KeyH keyup');
+      });
+    },
+  },
+  {
+    id: 'T5-ADV-63',
+    tier: 5,
+    feature: 'R4',
+    name: '_probeMediaHasAudio Calls el.play() Synchronously Before loadedmetadata When audioTracks/mozHasAudio Absent',
+    async run() {
+      const audioMod = await import('../../public/js/audio.js');
+      const { SoundManager } = audioMod;
+      const saved = {
+        document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+        AudioContext: Object.getOwnPropertyDescriptor(globalThis, 'AudioContext'),
+        URLCreate: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+        URLRevoke: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+      };
+      const timers = [];
+      let gestureActive = true;
+      let playCalledWithGesture = null;
+      let playBeforeMeta = false;
+      let metaFired = false;
+      let elPausedOnFinally = null;
+
+      class FakeCtx {
+        constructor() {
+          this.state = 'running';
+          this.destination = {};
+        }
+        resume() { return Promise.resolve(); }
+        createBuffer(ch, len, sr) { return { numberOfChannels: ch, length: len, sampleRate: sr, getChannelData: () => new Float32Array(len) }; }
+        createOscillator() { return { type: 'sine', frequency: { value: 440, setValueAtTime() {}, setTargetAtTime() {} }, connect() {}, disconnect() {}, start() {}, stop() {} }; }
+        createBiquadFilter() { return { type: 'lowpass', frequency: { value: 350, setTargetAtTime() {} }, Q: { value: 1 }, connect() {}, disconnect() {} }; }
+        createBufferSource() { return { buffer: null, loop: false, connect() {}, disconnect() {}, start() {}, stop() {} }; }
+        createMediaElementSource() { return { connect() {}, disconnect() {} }; }
+        createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+        createAnalyser() {
+          return {
+            fftSize: 1024,
+            connect() {},
+            disconnect() {},
+            getFloatTimeDomainData(buf) { buf[0] = 0.25; },
+          };
+        }
+      }
+
+      const fakeDoc = {
+        body: { appendChild() {}, removeChild() {} },
+        createElement(tag) {
+          const listeners = new Map();
+          const el = {
+            tagName: tag.toUpperCase(),
+            style: {},
+            readyState: 0,
+            paused: true,
+            ended: false,
+            duration: 10,
+            // Deliberately NO audioTracks and NO mozHasAudio (Chrome / Android Chrome behavior)
+            setAttribute() {},
+            addEventListener(ev, fn) {
+              if (!listeners.has(ev)) listeners.set(ev, []);
+              listeners.get(ev).push(fn);
+            },
+            removeEventListener(ev, fn) {
+              const arr = listeners.get(ev);
+              if (arr) listeners.set(ev, arr.filter((x) => x !== fn));
+            },
+            set src(v) {
+              if (v) {
+                const t = setTimeout(() => {
+                  metaFired = true;
+                  el.readyState = 1;
+                  for (const fn of listeners.get('loadedmetadata') || []) fn();
+                }, 15);
+                timers.push(t);
+              }
+            },
+            play() {
+              el.paused = false;
+              playCalledWithGesture = gestureActive;
+              playBeforeMeta = !metaFired;
+              return Promise.resolve();
+            },
+            pause() {
+              el.paused = true;
+              elPausedOnFinally = true;
+            },
+            load() {},
+            remove() {},
+          };
+          return el;
+        },
+      };
+
+      try {
+        Object.defineProperty(globalThis, 'document', { value: fakeDoc, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'AudioContext', { value: FakeCtx, configurable: true, writable: true });
+        Object.defineProperty(URL, 'createObjectURL', { value: () => 'blob:probe-mov', configurable: true, writable: true });
+        Object.defineProperty(URL, 'revokeObjectURL', { value: () => {}, configurable: true, writable: true });
+
+        const sm = new SoundManager(0.8);
+        const bigMov = { name: 'iphone_4k.mov', type: 'video/quicktime', size: 25 * 1024 * 1024 };
+        const probePromise = sm._probeMediaHasAudio(bigMov);
+        // Simulate synchronous user gesture expiring immediately after the click handler yields!
+        gestureActive = false;
+
+        const ok = await probePromise;
+        assert.equal(ok, true);
+        assert.equal(playCalledWithGesture, true, 'el.play() must be called synchronously inside user gesture');
+        assert.equal(playBeforeMeta, true, 'el.play() must be initiated before loadedmetadata resolves');
+        assert.equal(elPausedOnFinally, true, 'Probe element must be paused in finally');
+      } finally {
+        for (const t of timers) clearTimeout(t);
+        for (const [k, d] of [['document', saved.document], ['AudioContext', saved.AudioContext]]) {
+          if (d) Object.defineProperty(globalThis, k, d);
+          else delete globalThis[k];
+        }
+        if (saved.URLCreate) Object.defineProperty(URL, 'createObjectURL', saved.URLCreate);
+        else delete URL.createObjectURL;
+        if (saved.URLRevoke) Object.defineProperty(URL, 'revokeObjectURL', saved.URLRevoke);
+        else delete URL.revokeObjectURL;
+      }
+    },
+  },
+  {
+    id: 'T5-ADV-64',
+    tier: 5,
+    feature: 'R1+R3',
+    name: 'WebRTC Glare Epoch Guard, Deferred onnegotiationneeded Flush, & Answerer Pre-Offer Transceiver Discipline',
+    async run() {
+      const voiceMod = await import('../../public/js/voice.js');
+      const { VoiceAndStereoManager } = voiceMod;
+      const savedPc = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection');
+
+      const pcs = [];
+      let deferCreateOffer = false;
+      let resolveDeferredOffer = null;
+
+      class GlareTestPC {
+        constructor() {
+          this.signalingState = 'stable';
+          this.connectionState = 'new';
+          this.localDescription = null;
+          this.remoteDescription = null;
+          this._transceivers = [];
+          this._senders = [];
+          this.addTrackCalls = 0;
+          pcs.push(this);
+        }
+        addTransceiver(kind, init = {}) {
+          const sender = {
+            track: init.track || null,
+            replaceTrackCalls: [],
+            replaceTrack(t) { this.track = t; this.replaceTrackCalls.push(t); return Promise.resolve(); },
+          };
+          const tr = { mid: String(this._transceivers.length), direction: init.direction || 'recvonly', sender };
+          this._transceivers.push(tr);
+          this._senders.push(sender);
+          return tr;
+        }
+        addTrack(track, stream) {
+          this.addTrackCalls++;
+          const sender = {
+            track,
+            streams: [stream],
+            replaceTrackCalls: [],
+            replaceTrack(t) { this.track = t; this.replaceTrackCalls.push(t); return Promise.resolve(); },
+          };
+          this._transceivers.push({ mid: String(this._transceivers.length), direction: 'sendrecv', sender });
+          this._senders.push(sender);
+          return sender;
+        }
+        getTransceivers() { return this._transceivers; }
+        createOffer() {
+          if (deferCreateOffer) {
+            return new Promise((res) => { resolveDeferredOffer = res; });
+          }
+          return Promise.resolve({ type: 'offer', sdp: 'v=0\r\n' });
+        }
+        createAnswer() {
+          return Promise.resolve({ type: 'answer', sdp: 'v=0\r\n' });
+        }
+        setRemoteDescription(desc) {
+          this.remoteDescription = desc;
+          if (desc?.type === 'offer') {
+            if (this._transceivers.length === 0) {
+              this.addTransceiver('audio', { direction: 'recvonly' });
+              this.addTransceiver('audio', { direction: 'recvonly' });
+            }
+            this.signalingState = 'have-remote-offer';
+          } else if (desc?.type === 'answer') {
+            this.signalingState = 'stable';
+          }
+          return Promise.resolve();
+        }
+        setLocalDescription(desc) {
+          if (desc?.type === 'rollback') {
+            this.signalingState = 'stable';
+            return Promise.resolve();
+          }
+          this.localDescription = desc;
+          this.signalingState = desc?.type === 'offer' ? 'have-local-offer' : 'stable';
+          return Promise.resolve();
+        }
+        close() { this.signalingState = 'closed'; }
+      }
+
+      try {
+        Object.defineProperty(globalThis, 'RTCPeerConnection', { value: GlareTestPC, configurable: true, writable: true });
+
+        // 1. Answerer pre-offer transceiver discipline + replaceTrack(null) + Glare epoch guard
+        const signalsA = [];
+        const stereoTrack = { id: 'st_ans', kind: 'audio', label: 'stereo', enabled: true };
+        const fakeSm = {
+          getCarStereoInfo: () => ({ hasTrack: true }),
+          getCarStereoOutputStream: () => ({ id: 's_st', getAudioTracks: () => [stereoTrack], getTracks: () => [stereoTrack] }),
+          setCarStereoPlayback() {},
+        };
+        const ansMgr = new VoiceAndStereoManager({
+          soundManager: fakeSm,
+          multiplayer: { playerId: 'p_z', on: () => () => {}, sendRtcSignal: (m) => signalsA.push(m), sendVoiceState() {} },
+        });
+        ansMgr.syncRoomMembers({ localId: 'p_z', players: [{ id: 'p_z' }, { id: 'p_a' }], roomSettings: { voiceMode: 'party', allowCarStereo: true } });
+        ansMgr.syncCarStereoTrack({ force: false });
+        const ansPc = pcs[0];
+        assert.equal(ansPc.addTrackCalls, 0, 'Answerer must NOT call pc.addTrack before initial remote offer');
+        assert.equal(ansPc.getTransceivers().length, 0, 'Answerer transceivers must stay empty pre-offer');
+
+        // Initial offer arrives -> mic transceiver[0] stays recvonly with replaceTrack(null), stereo transceiver[1] gets stereoTrack
+        await ansMgr.handleRtcSignal({ fromId: 'p_a', targetId: 'p_z', signalType: 'offer', sdp: { type: 'offer', sdp: 'v=0\r\n' } });
+        assert.equal(ansPc.getTransceivers()[0].direction, 'recvonly');
+        assert.equal(ansPc.getTransceivers()[0].sender.track, null, 'Inactive mic transceiver must receive replaceTrack(null)');
+        assert.equal(ansPc.getTransceivers()[1].direction, 'sendrecv');
+        assert.equal(ansPc.getTransceivers()[1].sender.track, stereoTrack);
+
+        // Disable Car Radio and receive re-offer -> transceiver[1] must call replaceTrack(null)
+        ansMgr.setCarRadioEnabled(false);
+        await ansMgr.handleRtcSignal({ fromId: 'p_a', targetId: 'p_z', signalType: 'offer', sdp: { type: 'offer', sdp: 'v=0\r\n' } });
+        assert.equal(ansPc.getTransceivers()[1].direction, 'recvonly');
+        assert.equal(ansPc.getTransceivers()[1].sender.track, null, 'Disabling Car Radio + re-offer must clear stereo sender via replaceTrack(null)');
+
+        // Stale createOffer glare test on polite peer
+        signalsA.length = 0;
+        deferCreateOffer = true;
+        const ansPeer = ansMgr.peers.get('p_a');
+        const negPromise = ansMgr._negotiateOffer(ansPeer);
+        // While createOffer() is suspended, remote offer arrives
+        await ansMgr.handleRtcSignal({ fromId: 'p_a', targetId: 'p_z', signalType: 'offer', sdp: { type: 'offer', sdp: 'v=0\r\n' } });
+        assert.deepEqual(signalsA.map((s) => s.signalType), ['answer']);
+        // Resolve stale createOffer()
+        resolveDeferredOffer({ type: 'offer', sdp: 'v=0\r\nstale' });
+        await negPromise;
+        assert.deepEqual(signalsA.map((s) => s.signalType), ['answer'], 'Stale resolved createOffer must NOT send an offer after glare');
+        assert.equal(ansPc.signalingState, 'stable');
+        ansMgr.destroy();
+
+        // 2. Offerer deferred onnegotiationneeded flush after answer returns signalingState to stable
+        deferCreateOffer = false;
+        const signalsB = [];
+        const offMgr = new VoiceAndStereoManager({
+          soundManager: fakeSm,
+          multiplayer: { playerId: 'p_a', on: () => () => {}, sendRtcSignal: (m) => signalsB.push(m), sendVoiceState() {} },
+        });
+        offMgr.syncRoomMembers({ localId: 'p_a', players: [{ id: 'p_a' }, { id: 'p_z' }], roomSettings: { voiceMode: 'party', allowCarStereo: true } });
+        await new Promise((r) => setTimeout(r, 10));
+        const offPc = pcs[1];
+        assert.equal(offPc.signalingState, 'have-local-offer');
+        const initialOffers = signalsB.filter((s) => s.signalType === 'offer').length;
+        assert.equal(initialOffers, 1);
+
+        // Trigger onnegotiationneeded while in have-local-offer
+        offPc.onnegotiationneeded();
+        assert.equal(offMgr.peers.get('p_z')._needsNegotiation, true);
+
+        // Deliver answer -> must flush deferred _negotiateOffer and send follow-up offer
+        await offMgr.handleRtcSignal({ fromId: 'p_z', targetId: 'p_a', signalType: 'answer', sdp: { type: 'answer', sdp: 'v=0\r\n' } });
+        const afterAnswerOffers = signalsB.filter((s) => s.signalType === 'offer').length;
+        assert.equal(afterAnswerOffers, 2, 'Deferred onnegotiationneeded must flush once answer returns signalingState to stable');
+        offMgr.destroy();
+      } finally {
+        if (savedPc) Object.defineProperty(globalThis, 'RTCPeerConnection', savedPc);
+        else delete globalThis.RTCPeerConnection;
+      }
+    },
+  },
+  {
+    id: 'T5-ADV-65',
+    tier: 5,
+    feature: 'R1+Security',
+    name: 'Cloud MQTT Join-Time room_state/voice_state Ordering & Defense-in-Depth Caps (ICE 128/256, hasOwn)',
+    async run() {
+      const voiceMod = await import('../../public/js/voice.js');
+      const { VoiceAndStereoManager } = voiceMod;
+
+      // 1. Cloud MQTT join-time ordering: Host sends room_state before/with room_joined so G1 knows G2 before G2 voice_state arrives
+      await withMqttBroker(async ({ createCloudClient }) => {
+        const host = createCloudClient();
+        const g1 = createCloudClient();
+        const g2 = createCloudClient();
+        try {
+          await host.createRoom({ name: 'Host' });
+          await g1.joinRoom(host.roomCode, { name: 'Guest1' });
+          const deadline1 = Date.now() + 3000;
+          while (Date.now() < deadline1 && g1.roomState?.players?.length !== 2) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(g1.roomState?.players?.length, 2);
+
+          // G2 sends voice_state the instant room_joined fires
+          g2.on('room_joined', () => {
+            g2.sendVoiceState({ joined: true, micMuted: false, speaking: true, carStereoActive: false });
+          });
+          await g2.joinRoom(host.roomCode, { name: 'Guest2' });
+          const deadline2 = Date.now() + 4000;
+          const readVs = (cli, id) => { const s = cli.getVoicePeerStates(); return s instanceof Map ? s.get(id) : Object.hasOwn(s, id) ? s[id] : undefined; };
+          while (Date.now() < deadline2 && !readVs(g1, g2.playerId)) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          assert.equal(readVs(g1, g2.playerId)?.joined, true, 'Guest 1 must receive Guest 2 initial voice_state without Cloud join-time drop');
+        } finally {
+          host.disconnect?.();
+          g1.disconnect?.();
+          g2.disconnect?.();
+        }
+      });
+
+      // 2. VoiceAndStereoManager.syncRoomMembers re-broadcasts voice_state when new peer IDs appear
+      {
+        const sent = [];
+        const mgr = new VoiceAndStereoManager({
+          soundManager: { getCarStereoInfo: () => ({ hasTrack: false }) },
+          multiplayer: { playerId: 'p1', on: () => () => {}, sendVoiceState: (p) => sent.push(p), sendRtcSignal() {} },
+        });
+        mgr.joined = true;
+        mgr.syncRoomMembers({ localId: 'p1', players: [{ id: 'p1' }, { id: 'p2' }], roomSettings: { voiceMode: 'party' } });
+        assert.equal(sent.length, 1);
+        mgr.syncRoomMembers({ localId: 'p1', players: [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }], roomSettings: { voiceMode: 'party' } });
+        assert.equal(sent.length, 2, 'syncRoomMembers must re-broadcast voice_state when new peer appears');
+        mgr.destroy();
+      }
+
+      // 3. Defense-in-depth caps: pendingIceCandidates <= 128, Object.hasOwn in lookupRemotePlayer, ice_batch loop <= 256
+      {
+        const savedPc = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection');
+        class MinPC {
+          constructor() { this.signalingState = 'stable'; this.remoteDescription = null; }
+          addTransceiver() { return { mid: '0', sender: { replaceTrack() {} } }; }
+          createOffer() { return Promise.resolve({ type: 'offer', sdp: 'v=0\r\n' }); }
+          setLocalDescription() { return Promise.resolve(); }
+          close() {}
+        }
+        try {
+          Object.defineProperty(globalThis, 'RTCPeerConnection', { value: MinPC, configurable: true, writable: true });
+          const mgr = new VoiceAndStereoManager({
+            soundManager: { getCarStereoInfo: () => ({ hasTrack: false }) },
+            multiplayer: { playerId: 'p_a', on: () => () => {}, sendRtcSignal() {}, sendVoiceState() {} },
+          });
+          mgr.syncRoomMembers({
+            localId: 'p_a',
+            players: [{ id: 'p_a' }, { id: 'toString' }],
+            roomSettings: { voiceMode: 'party' },
+          });
+          for (let b = 0; b < 5; b++) {
+            await mgr.handleRtcSignal({
+              fromId: 'toString',
+              targetId: 'p_a',
+              signalType: 'ice_batch',
+              candidates: Array.from({ length: 100 }, (_, i) => ({ candidate: `c${b}_${i}`, sdpMid: '0', sdpMLineIndex: 0 })),
+            });
+          }
+          assert.equal(mgr.peers.get('toString').pendingIceCandidates.length, 128, 'pendingIceCandidates must be capped at 128');
+
+          // Ensure lookupRemotePlayer does not resolve Object.prototype.toString
+          mgr.updateSpatialAudio({
+            listenerPos: { x: 0, y: 0, z: 0 },
+            localRole: 'runner',
+            localAlive: true,
+            remotePlayersMap: {},
+            roomSettings: { voiceMode: 'party' },
+          });
+          mgr.destroy();
+        } finally {
+          if (savedPc) Object.defineProperty(globalThis, 'RTCPeerConnection', savedPc);
+          else delete globalThis.RTCPeerConnection;
+        }
+      }
+
+      // 4. server.mjs & multiplayer.js ice_batch 10,000-invalid-entry cap (fast & safe)
+      await withLanServer(async ({ connectClient }) => {
+        const host = await connectClient();
+        const guest = await connectClient();
+        try {
+          host.send({ type: 'create_room', profile: { name: 'H' } });
+          const created = await host.waitFor((m) => m.type === 'room_joined');
+          guest.send({ type: 'join_room', code: created.code, profile: { name: 'G' } });
+          const joined = await guest.waitFor((m) => m.type === 'room_joined');
+          const hugeInvalid = Array(10000).fill('invalid_ice_entry');
+          hugeInvalid[500] = { candidate: 'candidate:1 1 udp 1 127.0.0.1 9 typ host', sdpMid: '0', sdpMLineIndex: 0 };
+          const t0 = Date.now();
+          guest.send({ type: 'rtc_signal', targetId: created.playerId, signalType: 'ice_batch', candidates: hugeInvalid });
+          guest.send({ type: 'ping' });
+          await new Promise((r) => setTimeout(r, 60));
+          const dt = Date.now() - t0;
+          assert.ok(dt < 400, 'Capped ice_batch loop must stay fast');
+          const relayed = host.drainMessages().filter((m) => m.type === 'rtc_signal');
+          assert.equal(relayed.length, 0, 'Invalid candidates beyond index 256 must not be scanned/relayed');
+        } finally {
+          host.close();
+          guest.close();
+        }
+      });
+    },
+  },
 ];
+
+async function withRealMainAppHarness(fn) {
+  const keys = ['window', 'document', 'localStorage', 'navigator', 'requestAnimationFrame', 'RTCPeerConnection'];
+  const saved = new Map(keys.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  const domCache = new Map();
+  const winListeners = new Map();
+  const docListeners = new Map();
+
+  function makeEl(id = '', tag = 'div') {
+    const classes = new Set(['hidden']);
+    const evMap = new Map();
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      style: { setProperty(k, v) { this[k] = v; }, removeProperty(k) { delete this[k]; } },
+      dataset: {},
+      attributes: {},
+      children: [],
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          if (force === undefined) { if (classes.has(c)) { classes.delete(c); return false; } classes.add(c); return true; }
+          if (force) classes.add(c); else classes.delete(c);
+          return Boolean(force);
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { el.attributes[k] = String(v); },
+      getAttribute(k) { return el.attributes[k] ?? null; },
+      addEventListener(ev, handler) {
+        if (!evMap.has(ev)) evMap.set(ev, []);
+        evMap.get(ev).push(handler);
+      },
+      removeEventListener(ev, handler) {
+        const arr = evMap.get(ev);
+        if (arr) evMap.set(ev, arr.filter((h) => h !== handler));
+      },
+      dispatchEvent(e) {
+        for (const h of evMap.get(e.type) || []) h(e);
+      },
+      setPointerCapture() {},
+      releasePointerCapture() {},
+      appendChild(child) { el.children.push(child); return child; },
+      removeChild(child) { el.children = el.children.filter((c) => c !== child); },
+      remove() {},
+      contains() { return false; },
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getContext(kind) {
+        if (kind === '2d') {
+          return new Proxy({}, { get: (t, p) => (p in t ? t[p] : () => {}) });
+        }
+        return null;
+      },
+    };
+    return el;
+  }
+
+  const doc = {
+    body: makeEl('body', 'body'),
+    hidden: false,
+    visibilityState: 'visible',
+    readyState: 'complete',
+    getElementById(id) {
+      if (!domCache.has(id)) domCache.set(id, makeEl(id));
+      return domCache.get(id);
+    },
+    createElement(tag) { return makeEl('', tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(ev, handler) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(handler);
+    },
+    removeEventListener() {},
+  };
+
+  const win = {
+    location: { pathname: '/', search: '', origin: 'http://127.0.0.1' },
+    history: { replaceState() {} },
+    innerWidth: 1280,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    addEventListener(ev, handler) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(handler);
+    },
+    removeEventListener() {},
+    dispatchEvent(e) {
+      for (const h of winListeners.get(e.type) || []) h(e);
+    },
+  };
+
+  const store = new Map();
+  const ls = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+
+  class HarnessPC {
+    constructor() { this.signalingState = 'stable'; this.connectionState = 'new'; }
+    addTransceiver() { return { mid: '0', sender: { replaceTrack() {} } }; }
+    createOffer() { return Promise.resolve({ type: 'offer', sdp: 'v=0\r\n' }); }
+    setLocalDescription() { return Promise.resolve(); }
+    close() { this.signalingState = 'closed'; }
+  }
+
+  try {
+    Object.defineProperty(globalThis, 'window', { value: win, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'document', { value: doc, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'localStorage', { value: ls, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'node' }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { value: () => 1, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCPeerConnection', { value: HarnessPC, configurable: true, writable: true });
+
+    await import('../../public/js/main.js?harness=' + Date.now() + '_' + Math.random().toString(36).slice(2));
+    for (const h of winListeners.get('DOMContentLoaded') || []) h();
+    const app = win.__SMASHY_KART__;
+    assert.ok(app, 'Expected SmashyKartApp instance on window.__SMASHY_KART__');
+    await app.init();
+    try {
+      return await fn({ app, doc, win });
+    } finally {
+      app.voice?.destroy?.();
+      app.net?.disconnect?.();
+    }
+  } finally {
+    for (const [k, d] of saved.entries()) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+  }
+}
