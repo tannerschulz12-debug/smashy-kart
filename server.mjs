@@ -5,6 +5,17 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  VALID_COP_VEHICLE_IDS,
+  VALID_RACER_VEHICLE_IDS,
+  ROOM_ABILITY_IDS,
+  ABILITY_TUNING_IDS,
+  createDefaultRoomSettings,
+  sanitizeRoomSettingsPayload,
+  clampAbilityEventFields,
+  clampPvpBumpPayload,
+  isAbilityEnabledForEvent,
+} from './public/js/config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -114,12 +125,335 @@ function createClosePayload(code = 1000, reason = '') {
   return buf;
 }
 
-const VALID_COP_VEHICLE_IDS = new Set(['cop_cruiser', 'cop_swat', 'cop_heli', 'cop_tank']);
+const COP_VEHICLE_ID_SET = new Set(VALID_COP_VEHICLE_IDS);
+const RACER_VEHICLE_ID_SET = new Set(VALID_RACER_VEHICLE_IDS);
 const VALID_SOUND_SLOTS = new Set(['boost', 'crash', 'item', 'horn', 'busted', 'nuke']);
 const SAFE_AUDIO_DATA_URL_RE = /^data:audio\/(?:wav|mpeg|mp3|ogg|webm|mp4);base64,[A-Za-z0-9+/=]+$/;
 const MAX_SOUND_DATA_URL_LEN = 190000;
+const POISON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const TOP_SETTINGS_BOOL_KEYS = new Set([
+  'aiCopsEnabled',
+  'civilianOnlyAi',
+  'destructibleBuildingsEnabled',
+  'nukeKillDoubleOdds',
+  'instantCopMissileReload',
+]);
+const TOP_SETTINGS_COPY_KEYS = new Set([
+  'biome',
+  'buildingDestructionLevel',
+  'copIntensity',
+  'startStars',
+  'trafficDensity',
+  'itemBoxDensity',
+  'sugarBoxRate',
+  'gravityMult',
+  'worldSeed',
+]);
+const LOBBY_RULES_BOOL_KEYS = new Set([
+  'lockStats',
+  'allowCarChoice',
+  'allowModeChoice',
+  'allowCustomPhotos',
+  'allowPlayerCops',
+  'shareHostSounds',
+]);
+const ACTIVE_BUFF_KEYS = ['star', 'mega', 'boost', 'sugar', 'shrunk', 'shockwave'];
 
-function sanitizeProfile(raw = {}, fallbackName = 'Player') {
+function isPlainObj(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function finiteOr(val, fallback = 0) {
+  if (val === null || val === undefined || typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+    return fallback;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function clampNum(val, min, max, fallback) {
+  if (val === null || val === undefined || typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+    return fallback;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function parseStrictBool(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return undefined;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  }
+  return undefined;
+}
+
+function stripPoisonShallow(raw, maxKeys = 48) {
+  if (!isPlainObj(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const key of Object.keys(raw)) {
+    if (POISON_KEYS.has(key)) continue;
+    if (count >= maxKeys) break;
+    out[key] = raw[key];
+    count++;
+  }
+  return out;
+}
+
+function normalizeVehicleBucketPatch(rawBucket) {
+  if (!isPlainObj(rawBucket)) return undefined;
+  const out = {};
+  if (Object.hasOwn(rawBucket, 'team') && isPlainObj(rawBucket.team)) {
+    out.team = stripPoisonShallow(rawBucket.team, 16);
+  }
+  if (Object.hasOwn(rawBucket, 'perVehicle')) {
+    if (rawBucket.perVehicle === null) {
+      out.perVehicle = null;
+    } else if (isPlainObj(rawBucket.perVehicle)) {
+      const perOut = {};
+      for (const vid of Object.keys(rawBucket.perVehicle)) {
+        if (POISON_KEYS.has(vid)) continue;
+        const entry = rawBucket.perVehicle[vid];
+        if (isPlainObj(entry)) {
+          perOut[vid] = stripPoisonShallow(entry, 16);
+        }
+      }
+      out.perVehicle = perOut;
+    }
+  }
+  return out;
+}
+
+function normalizeRoomSettingsPatch(raw) {
+  if (!isPlainObj(raw)) return {};
+  const out = {};
+
+  for (const key of Object.keys(raw)) {
+    if (POISON_KEYS.has(key)) continue;
+    if (TOP_SETTINGS_BOOL_KEYS.has(key)) {
+      const b = parseStrictBool(raw[key]);
+      if (b !== undefined) out[key] = b;
+    } else if (TOP_SETTINGS_COPY_KEYS.has(key)) {
+      out[key] = raw[key];
+    }
+  }
+
+  if (Object.hasOwn(raw, 'enabledItems') && isPlainObj(raw.enabledItems)) {
+    const cleanItems = {};
+    for (const id of ROOM_ABILITY_IDS) {
+      if (!Object.hasOwn(raw.enabledItems, id)) continue;
+      const b = parseStrictBool(raw.enabledItems[id]);
+      if (b !== undefined) cleanItems[id] = b;
+    }
+    out.enabledItems = cleanItems;
+  }
+
+  if (Object.hasOwn(raw, 'itemWeights') && isPlainObj(raw.itemWeights)) {
+    const cleanWeights = {};
+    for (const id of ROOM_ABILITY_IDS) {
+      if (Object.hasOwn(raw.itemWeights, id)) {
+        cleanWeights[id] = raw.itemWeights[id];
+      }
+    }
+    out.itemWeights = cleanWeights;
+  }
+
+  if (Object.hasOwn(raw, 'lobbyRules') && isPlainObj(raw.lobbyRules)) {
+    const cleanRules = {};
+    for (const rk of Object.keys(raw.lobbyRules)) {
+      if (POISON_KEYS.has(rk)) continue;
+      if (LOBBY_RULES_BOOL_KEYS.has(rk)) {
+        const b = parseStrictBool(raw.lobbyRules[rk]);
+        if (b !== undefined) cleanRules[rk] = b;
+      } else {
+        cleanRules[rk] = raw.lobbyRules[rk];
+      }
+    }
+    out.lobbyRules = cleanRules;
+  }
+
+  if (Object.hasOwn(raw, 'vehicleTuning') && isPlainObj(raw.vehicleTuning)) {
+    const vtOut = {};
+    if (Object.hasOwn(raw.vehicleTuning, 'racers')) {
+      const racers = normalizeVehicleBucketPatch(raw.vehicleTuning.racers);
+      if (racers !== undefined) vtOut.racers = racers;
+    }
+    if (Object.hasOwn(raw.vehicleTuning, 'cops')) {
+      const cops = normalizeVehicleBucketPatch(raw.vehicleTuning.cops);
+      if (cops !== undefined) vtOut.cops = cops;
+    }
+    out.vehicleTuning = vtOut;
+  }
+
+  if (Object.hasOwn(raw, 'abilityTuning') && isPlainObj(raw.abilityTuning)) {
+    const atOut = {};
+    for (const abId of ABILITY_TUNING_IDS) {
+      if (!Object.hasOwn(raw.abilityTuning, abId)) continue;
+      const entry = raw.abilityTuning[abId];
+      if (entry === null) {
+        atOut[abId] = null;
+      } else if (isPlainObj(entry)) {
+        const cleanAb = {};
+        for (const fk of Object.keys(entry)) {
+          if (POISON_KEYS.has(fk)) continue;
+          if (abId === 'cop_missile' && fk === 'unlimitedActive') {
+            const b = parseStrictBool(entry[fk]);
+            if (b !== undefined) cleanAb.unlimitedActive = b;
+          } else {
+            cleanAb[fk] = entry[fk];
+          }
+        }
+        atOut[abId] = cleanAb;
+      }
+    }
+    out.abilityTuning = atOut;
+  }
+
+  return out;
+}
+
+function sanitizeRoomSettingsSafe(current, patch) {
+  return sanitizeRoomSettingsPayload(
+    normalizeRoomSettingsPatch(current),
+    normalizeRoomSettingsPatch(patch)
+  );
+}
+
+function sanitizeActiveBuffs(raw) {
+  if (!isPlainObj(raw)) return null;
+  const out = {};
+  for (const key of ACTIVE_BUFF_KEYS) {
+    out[key] = parseStrictBool(raw[key]) === true;
+  }
+  return out;
+}
+
+function sanitizeEventValue(val, depth = 0) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') return val.slice(0, 256);
+  if (depth >= 2) return null;
+  if (Array.isArray(val)) {
+    const arr = [];
+    for (let i = 0; i < val.length && i < 32; i++) {
+      arr.push(sanitizeEventValue(val[i], depth + 1));
+    }
+    return arr;
+  }
+  if (isPlainObj(val)) {
+    const obj = {};
+    let count = 0;
+    for (const k of Object.keys(val)) {
+      if (POISON_KEYS.has(k)) continue;
+      if (count >= 32) break;
+      const sanitized = sanitizeEventValue(val[k], depth + 1);
+      if (sanitized !== undefined) {
+        obj[k] = sanitized;
+        count++;
+      }
+    }
+    return obj;
+  }
+  return undefined;
+}
+
+function sanitizeAbilityEventPayload(raw) {
+  if (!isPlainObj(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const k of Object.keys(raw)) {
+    if (POISON_KEYS.has(k)) continue;
+    if (count >= 48) break;
+    const sanitized = sanitizeEventValue(raw[k], 0);
+    if (sanitized !== undefined) {
+      out[k] = sanitized;
+      count++;
+    }
+  }
+  const clamped = clampAbilityEventFields(out);
+  if (!clamped) return null;
+  try {
+    if (Buffer.byteLength(JSON.stringify(clamped), 'utf8') > 16384) return null;
+  } catch {
+    return null;
+  }
+  return clamped;
+}
+
+function sanitizeBuildingDamageEntry(raw) {
+  if (!isPlainObj(raw)) return null;
+  const buildingId = typeof raw.buildingId === 'string' ? raw.buildingId.trim().slice(0, 64) : '';
+  if (!buildingId) return null;
+  const out = {
+    buildingId,
+    destroyed: parseStrictBool(raw.destroyed) === true,
+  };
+  if (typeof raw.chunkKey === 'string' && raw.chunkKey.trim()) {
+    out.chunkKey = raw.chunkKey.trim().slice(0, 32);
+  }
+  if (typeof raw.cause === 'string' && raw.cause.trim()) {
+    out.cause = raw.cause.trim().slice(0, 32);
+  }
+  const dmg = finiteOr(raw.damage, null);
+  if (dmg !== null) {
+    out.damage = Math.max(0, Math.min(2500, dmg));
+  }
+  const dmgFrac = finiteOr(raw.damageFrac, null);
+  if (dmgFrac !== null) {
+    out.damageFrac = Math.max(0, Math.min(1, dmgFrac));
+  }
+  const hp = finiteOr(raw.hp, null);
+  if (hp !== null) {
+    out.hp = Math.max(0, Math.min(5000, hp));
+  }
+  const maxHp = finiteOr(raw.maxHp, null);
+  if (maxHp !== null) {
+    out.maxHp = Math.max(1, Math.min(5000, maxHp));
+  }
+  for (const coord of ['x', 'y', 'z', 'impactX', 'impactY', 'impactZ']) {
+    const cv = finiteOr(raw[coord], null);
+    if (cv !== null) {
+      out[coord] = cv;
+    }
+  }
+  return out;
+}
+
+function sanitizeBuildingDamagePayload(raw) {
+  if (!isPlainObj(raw)) return null;
+  const src = isPlainObj(raw.event) ? raw.event : raw;
+  const rawEvents = Array.isArray(src.events)
+    ? src.events
+    : Array.isArray(src.items)
+      ? src.items
+      : null;
+  if (rawEvents) {
+    const cleanEvents = [];
+    for (let i = 0; i < rawEvents.length && cleanEvents.length < 64; i++) {
+      const entry = sanitizeBuildingDamageEntry(rawEvents[i]);
+      if (entry) cleanEvents.push(entry);
+    }
+    const single = sanitizeBuildingDamageEntry(src);
+    if (cleanEvents.length === 0 && !single) return null;
+    const out = single ? { ...single } : {};
+    if (cleanEvents.length > 0) out.events = cleanEvents;
+    return out;
+  }
+  return sanitizeBuildingDamageEntry(src);
+}
+
+function sanitizeProfile(rawInput = {}, fallbackName = 'Player') {
+  const raw = isPlainObj(rawInput) ? rawInput : {};
   const out = {};
   if (typeof raw.name === 'string') {
     out.name = raw.name.trim().slice(0, 22) || fallbackName;
@@ -127,7 +461,7 @@ function sanitizeProfile(raw = {}, fallbackName = 'Player') {
   if (raw.playerRole === 'cop' || raw.playerRole === 'runner') {
     out.playerRole = raw.playerRole;
   }
-  if (typeof raw.copVehicleId === 'string' && VALID_COP_VEHICLE_IDS.has(raw.copVehicleId)) {
+  if (typeof raw.copVehicleId === 'string' && COP_VEHICLE_ID_SET.has(raw.copVehicleId)) {
     out.copVehicleId = raw.copVehicleId;
   }
   if (
@@ -137,8 +471,8 @@ function sanitizeProfile(raw = {}, fallbackName = 'Player') {
   ) {
     out.characterMode = raw.characterMode;
   }
-  if (typeof raw.vehicleId === 'string') {
-    out.vehicleId = raw.vehicleId.slice(0, 24);
+  if (typeof raw.vehicleId === 'string' && RACER_VEHICLE_ID_SET.has(raw.vehicleId)) {
+    out.vehicleId = raw.vehicleId;
   }
   if (typeof raw.primaryColor === 'string') {
     out.primaryColor = raw.primaryColor.slice(0, 16);
@@ -157,174 +491,10 @@ function sanitizeProfile(raw = {}, fallbackName = 'Player') {
     out.avatarDataUrl = raw.avatarDataUrl;
   }
   if (raw.ready !== undefined) {
-    out.ready = Boolean(raw.ready);
+    const b = parseStrictBool(raw.ready);
+    if (b !== undefined) out.ready = b;
   }
   return out;
-}
-
-const ROOM_ABILITY_IDS = [
-  'tactical_nuke',
-  'homing_rocket',
-  'sugar_rush',
-  'triple_boost',
-  'star_power',
-  'mega_giant',
-  'banana_bunch',
-  'bomb_toss',
-  'lightning_zap',
-  'super_horn',
-];
-
-function clampServerDropRatePct(val) {
-  if (val === null || val === undefined || val === '') return 100;
-  const num = Number(val);
-  if (!Number.isFinite(num)) return 100;
-  const clamped = Math.max(0.1, Math.min(1000, num));
-  return Math.round(clamped * 10) / 10;
-}
-
-function defaultRoomItemWeights() {
-  const out = {};
-  for (const id of ROOM_ABILITY_IDS) out[id] = 100;
-  return out;
-}
-
-function defaultRoomSettings() {
-  return {
-    biome: 'city',
-    aiCopsEnabled: true,
-    copIntensity: 1.0,
-    startStars: 1,
-    trafficDensity: 1.0,
-    itemBoxDensity: 1.2,
-    sugarBoxRate: 1.0,
-    nukeKillDoubleOdds: true,
-    instantCopMissileReload: false,
-    gravityMult: 1.0,
-    worldSeed: Math.floor(100000 + Math.random() * 900000),
-    enabledItems: {
-      tactical_nuke: true,
-      homing_rocket: true,
-      sugar_rush: true,
-      triple_boost: true,
-      star_power: true,
-      mega_giant: true,
-      banana_bunch: true,
-      bomb_toss: true,
-      lightning_zap: true,
-      super_horn: true,
-    },
-    itemWeights: defaultRoomItemWeights(),
-    lobbyRules: {
-      lockStats: true,
-      allowCarChoice: true,
-      allowModeChoice: true,
-      allowCustomPhotos: true,
-      allowPlayerCops: true,
-      shareHostSounds: true,
-      universalSpeedMult: 1.0,
-      universalDriftMult: 1.0,
-      universalMassMult: 1.0,
-      universalScaleMult: 1.0,
-      universalVehicleId: 'sedan',
-      universalCharacterMode: 'car_driver',
-    },
-  };
-}
-
-function sanitizeRoomSettings(current, patch = {}) {
-  const next = { ...current };
-  if (patch.biome === 'city' || patch.biome === 'desert' || patch.biome === 'snow') {
-    next.biome = patch.biome;
-  }
-  if (patch.aiCopsEnabled !== undefined) {
-    next.aiCopsEnabled = Boolean(patch.aiCopsEnabled);
-  } else if (next.aiCopsEnabled === undefined) {
-    next.aiCopsEnabled = true;
-  }
-  if (patch.copIntensity !== undefined && patch.copIntensity !== null && Number.isFinite(Number(patch.copIntensity))) {
-    next.copIntensity = Math.max(0.4, Math.min(2.0, Number(patch.copIntensity)));
-  }
-  if (patch.startStars !== undefined && patch.startStars !== null && Number.isFinite(Number(patch.startStars))) {
-    next.startStars = Math.max(1, Math.min(5, Math.round(Number(patch.startStars))));
-  }
-  if (patch.trafficDensity !== undefined && patch.trafficDensity !== null && Number.isFinite(Number(patch.trafficDensity))) {
-    next.trafficDensity = Math.max(0, Math.min(2.0, Number(patch.trafficDensity)));
-  }
-  if (patch.itemBoxDensity !== undefined && patch.itemBoxDensity !== null && Number.isFinite(Number(patch.itemBoxDensity))) {
-    next.itemBoxDensity = Math.round(Math.max(0.1, Math.min(5.0, Number(patch.itemBoxDensity))) * 100) / 100;
-  }
-  if (patch.sugarBoxRate !== undefined && patch.sugarBoxRate !== null && Number.isFinite(Number(patch.sugarBoxRate))) {
-    next.sugarBoxRate = Math.round(Math.max(0.0, Math.min(5.0, Number(patch.sugarBoxRate))) * 100) / 100;
-  }
-  if (patch.nukeKillDoubleOdds !== undefined) {
-    next.nukeKillDoubleOdds = Boolean(patch.nukeKillDoubleOdds);
-  } else if (next.nukeKillDoubleOdds === undefined) {
-    next.nukeKillDoubleOdds = true;
-  }
-  if (patch.instantCopMissileReload !== undefined) {
-    next.instantCopMissileReload = Boolean(patch.instantCopMissileReload);
-  } else if (next.instantCopMissileReload === undefined) {
-    next.instantCopMissileReload = false;
-  }
-  if (patch.gravityMult !== undefined && patch.gravityMult !== null && Number.isFinite(Number(patch.gravityMult))) {
-    next.gravityMult = Math.max(0.4, Math.min(1.6, Number(patch.gravityMult)));
-  }
-  if (patch.worldSeed !== undefined && patch.worldSeed !== null && Number.isFinite(Number(patch.worldSeed))) {
-    next.worldSeed = Math.floor(Math.abs(Number(patch.worldSeed))) || 777123;
-  }
-  if (patch.enabledItems && typeof patch.enabledItems === 'object') {
-    next.enabledItems = { ...next.enabledItems };
-    for (const [k, v] of Object.entries(patch.enabledItems)) {
-      next.enabledItems[k] = Boolean(v);
-    }
-  }
-  if (patch.itemWeights && typeof patch.itemWeights === 'object') {
-    const mergedWeights = { ...defaultRoomItemWeights(), ...(next.itemWeights || {}) };
-    for (const [k, v] of Object.entries(patch.itemWeights)) {
-      if (ROOM_ABILITY_IDS.includes(k)) {
-        mergedWeights[k] = clampServerDropRatePct(v);
-      }
-    }
-    next.itemWeights = mergedWeights;
-  } else if (!next.itemWeights || typeof next.itemWeights !== 'object') {
-    next.itemWeights = defaultRoomItemWeights();
-  }
-  if (patch.lobbyRules && typeof patch.lobbyRules === 'object') {
-    const curR = next.lobbyRules || {};
-    const pr = patch.lobbyRules;
-    next.lobbyRules = {
-      lockStats: pr.lockStats !== undefined ? Boolean(pr.lockStats) : curR.lockStats !== false,
-      allowCarChoice: pr.allowCarChoice !== undefined ? Boolean(pr.allowCarChoice) : curR.allowCarChoice !== false,
-      allowModeChoice: pr.allowModeChoice !== undefined ? Boolean(pr.allowModeChoice) : curR.allowModeChoice !== false,
-      allowCustomPhotos: pr.allowCustomPhotos !== undefined ? Boolean(pr.allowCustomPhotos) : curR.allowCustomPhotos !== false,
-      allowPlayerCops: pr.allowPlayerCops !== undefined ? Boolean(pr.allowPlayerCops) : curR.allowPlayerCops !== false,
-      shareHostSounds: pr.shareHostSounds !== undefined ? Boolean(pr.shareHostSounds) : curR.shareHostSounds !== false,
-      universalSpeedMult: Number.isFinite(Number(pr.universalSpeedMult))
-        ? Math.max(0.6, Math.min(1.7, Number(pr.universalSpeedMult)))
-        : curR.universalSpeedMult ?? 1.0,
-      universalDriftMult: Number.isFinite(Number(pr.universalDriftMult))
-        ? Math.max(0.6, Math.min(1.7, Number(pr.universalDriftMult)))
-        : curR.universalDriftMult ?? 1.0,
-      universalMassMult: Number.isFinite(Number(pr.universalMassMult))
-        ? Math.max(0.6, Math.min(1.9, Number(pr.universalMassMult)))
-        : curR.universalMassMult ?? 1.0,
-      universalScaleMult: Number.isFinite(Number(pr.universalScaleMult))
-        ? Math.max(0.65, Math.min(1.7, Number(pr.universalScaleMult)))
-        : curR.universalScaleMult ?? 1.0,
-      universalVehicleId:
-        typeof pr.universalVehicleId === 'string'
-          ? pr.universalVehicleId.slice(0, 24)
-          : curR.universalVehicleId || 'sedan',
-      universalCharacterMode:
-        pr.universalCharacterMode === 'photo_car' || pr.universalCharacterMode === 'runner'
-          ? pr.universalCharacterMode
-          : pr.universalCharacterMode === 'car_driver'
-            ? 'car_driver'
-            : curR.universalCharacterMode || 'car_driver',
-    };
-  }
-  return next;
 }
 
 export function createSmashyServer() {
@@ -369,18 +539,734 @@ export function createSmashyServer() {
     }
   }
 
+  function isRoomMatchActive(room) {
+    return Boolean(
+      room &&
+        (room.state === 'countdown' ||
+          room.state === 'playing' ||
+          (room.match && !room.match.finished))
+    );
+  }
+
+  const SPATIAL_ORIGIN_BOUNDED_ABILITIES = new Set([
+    'cop_missile',
+    'homing_rocket',
+    'rpg_rocket',
+    'bomb_toss',
+    'banana_bunch',
+    'lightning_zap',
+    'super_horn',
+  ]);
+
+  function getSpawnGridPos(spawnIndex = 0) {
+    const idx = ((Math.floor(Number(spawnIndex) || 0) % 16) + 16) % 16;
+    const laneOffsets = [-9.9, -3.3, 3.3, 9.9];
+    return {
+      x: laneOffsets[idx % 4],
+      z: -4.0 - Math.floor(idx / 4) * 7.8,
+    };
+  }
+
+  function parseBuildingChunkCenter(entry) {
+    if (!entry || typeof entry.buildingId !== 'string' || !entry.buildingId.includes(':')) {
+      return null;
+    }
+    const idChunkStr = entry.buildingId.slice(0, entry.buildingId.lastIndexOf(':'));
+    const parts = idChunkStr.split(',');
+    if (parts.length !== 2 || !/^-?\d+$/.test(parts[0]) || !/^-?\d+$/.test(parts[1])) {
+      return null;
+    }
+    const cx = Number(parts[0]);
+    const cz = Number(parts[1]);
+    if (!Number.isInteger(cx) || !Number.isInteger(cz)) return null;
+    if (typeof entry.chunkKey === 'string' && entry.chunkKey.trim() && entry.chunkKey.trim() !== idChunkStr) {
+      return { mismatch: true };
+    }
+    return { x: cx * 60 + 30, z: cz * 60 + 30, chunkKey: idChunkStr };
+  }
+
+  function isBuildingDamageEntryInRange(entry, refPos, recentNuke = null, room = null) {
+    if (!entry || !refPos) return false;
+    let nukeX = recentNuke?.x;
+    let nukeZ = recentNuke?.z;
+    if (recentNuke?.targetId && room?.clients) {
+      const tClient = room.clients.get(recentNuke.targetId);
+      if (tClient?._lastPos && Number.isFinite(tClient._lastPos.x) && Number.isFinite(tClient._lastPos.z)) {
+        nukeX = tClient._lastPos.x;
+        nukeZ = tClient._lastPos.z;
+      }
+    }
+    const nukeOk =
+      entry.cause === 'tactical_nuke' &&
+      recentNuke &&
+      Date.now() - recentNuke.at <= 15000 &&
+      Number.isFinite(nukeX) &&
+      Number.isFinite(nukeZ);
+    const inDist = (px, pz, maxD) =>
+      Math.hypot(px - refPos.x, pz - refPos.z) <= maxD ||
+      (nukeOk && Math.hypot(px - nukeX, pz - nukeZ) <= 180);
+    const hasCoords = Number.isFinite(entry.x) && Number.isFinite(entry.z);
+    const hasImpactCoords = Number.isFinite(entry.impactX) && Number.isFinite(entry.impactZ);
+    if (hasCoords && !inDist(entry.x, entry.z, 600)) return false;
+    if (hasImpactCoords && !inDist(entry.impactX, entry.impactZ, 600)) return false;
+    const cc = parseBuildingChunkCenter(entry);
+    if (cc?.mismatch) return false;
+    if (cc) {
+      if (!inDist(cc.x, cc.z, 650)) return false;
+    } else {
+      if (typeof entry.chunkKey === 'string' && entry.chunkKey.trim()) return false;
+      if (!hasCoords && !hasImpactCoords) return false;
+    }
+    return true;
+  }
+
+  function isBuildingDamagePayloadInRange(clean, refPos, recentNuke = null, room = null) {
+    if (!clean || !refPos) return false;
+    if (clean.buildingId && !isBuildingDamageEntryInRange(clean, refPos, recentNuke, room)) return false;
+    if (Array.isArray(clean.events)) {
+      for (const item of clean.events) {
+        if (!isBuildingDamageEntryInRange(item, refPos, recentNuke, room)) return false;
+      }
+    }
+    return true;
+  }
+
+  function resolveNonFlyingServerY(client, rawY, safeVy, safeGroundY, claimedFlying, rawX = undefined, rawZ = undefined, isRunner = false) {
+    if (!client._airborneState) {
+      client._airborneState = {
+        airborneSince: null,
+        prevY: null,
+        prevVy: null,
+        prevGroundY: null,
+        prevX: null,
+        prevZ: null,
+        flatSkipCooldownUntil: 0,
+        elevatedGroundSince: null,
+        elevatedGroundDist: 0,
+        elevatedGroundStationarySince: null,
+        elevatedGroundAnchorX: null,
+        elevatedGroundAnchorZ: null,
+        elevatedGroundExitSince: null,
+        elevatedGroundCooldownUntil: 0,
+        elevatedGroundLatched: false,
+        elevatedGroundEnteredFromBelow: false,
+        elevatedFromFlatEntry: false,
+        elevatedFromLowVy: false,
+        elevatedFromSubSugarVy: false,
+        flatCount: 0,
+        oscCount: 0,
+        prevDir: 0,
+        vyFlipCount: 0,
+        wasBallistic: false,
+        apexStartAt: null,
+        hoverClamped: false,
+        groundedSince: null,
+        negVyMinY: null,
+        posVyMaxY: null,
+      };
+    }
+    const tracker = client._airborneState;
+    if (tracker.prevX === undefined) tracker.prevX = null;
+    if (tracker.prevZ === undefined) tracker.prevZ = null;
+    if (tracker.flatSkipCooldownUntil === undefined) tracker.flatSkipCooldownUntil = 0;
+    if (tracker.elevatedGroundSince === undefined) tracker.elevatedGroundSince = null;
+    if (tracker.elevatedGroundDist === undefined) tracker.elevatedGroundDist = 0;
+    if (tracker.elevatedGroundStationarySince === undefined) tracker.elevatedGroundStationarySince = null;
+    if (tracker.elevatedGroundAnchorX === undefined) tracker.elevatedGroundAnchorX = null;
+    if (tracker.elevatedGroundAnchorZ === undefined) tracker.elevatedGroundAnchorZ = null;
+    if (tracker.elevatedGroundExitSince === undefined) tracker.elevatedGroundExitSince = null;
+    if (tracker.elevatedGroundCooldownUntil === undefined) tracker.elevatedGroundCooldownUntil = 0;
+    if (tracker.elevatedGroundLatched === undefined) tracker.elevatedGroundLatched = false;
+    if (tracker.elevatedGroundEnteredFromBelow === undefined) tracker.elevatedGroundEnteredFromBelow = false;
+    if (tracker.elevatedFromFlatEntry === undefined) tracker.elevatedFromFlatEntry = false;
+    if (tracker.elevatedFromLowVy === undefined) tracker.elevatedFromLowVy = false;
+    if (tracker.elevatedFromSubSugarVy === undefined) tracker.elevatedFromSubSugarVy = false;
+    const safeX = rawX !== undefined && rawX !== null && Number.isFinite(Number(rawX)) ? clampNum(rawX, -5000, 5000, 0) : null;
+    const safeZ = rawZ !== undefined && rawZ !== null && Number.isFinite(Number(rawZ)) ? clampNum(rawZ, -5000, 5000, 0) : null;
+    const room = client.roomCode ? rooms.get(client.roomCode) : null;
+    const gravityMult = clampNum(room?.settings?.gravityMult, 0.4, 1.6, 1.0);
+    const maxApexMs = Math.round(450 / Math.max(0.5, gravityMult));
+    const maxAirborneMs = Math.round(2500 / Math.min(1.0, Math.max(0.4, gravityMult)));
+    const nowMs = Date.now();
+    const clampedY = clampNum(rawY, -20, 45, 0);
+
+    const prevElevatedEnteredFromBelow = Boolean(tracker.elevatedGroundEnteredFromBelow);
+    const prevElevatedFromFlat = Boolean(tracker.elevatedFromFlatEntry);
+    const prevElevatedFromLowVy = Boolean(tracker.elevatedFromLowVy);
+    const prevElevatedFromSubSugarVy = Boolean(tracker.elevatedFromSubSugarVy);
+    let effectiveGroundY = clampNum(safeGroundY, -5, 5.05, 0);
+    const dxz =
+      tracker.prevX !== null && tracker.prevZ !== null && safeX !== null && safeZ !== null
+        ? Math.hypot(safeX - tracker.prevX, safeZ - tracker.prevZ)
+        : null;
+    if (tracker.hoverClamped && effectiveGroundY > (tracker.prevGroundY ?? 0) + 0.5) {
+      effectiveGroundY = Math.max(0, tracker.prevGroundY ?? 0);
+    }
+    const occupyingElevatedSurface =
+      effectiveGroundY > 2.2 &&
+      (clampedY <= effectiveGroundY + 0.4 ||
+        (tracker.hoverClamped && tracker.prevGroundY !== null && tracker.prevGroundY > 2.2));
+
+    const latchHoverClamp = () => {
+      if (tracker.elevatedGroundSince !== null || prevElevatedEnteredFromBelow || prevElevatedFromFlat || prevElevatedFromLowVy) {
+        tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+      }
+      tracker.hoverClamped = true;
+      tracker.groundedSince = null;
+      tracker.wasBallistic = false;
+      tracker.apexStartAt = null;
+      tracker.flatCount = 0;
+      tracker.oscCount = 0;
+      tracker.prevDir = 0;
+      tracker.vyFlipCount = 0;
+      tracker.negVyMinY = null;
+      tracker.posVyMaxY = null;
+      tracker.prevY = effectiveGroundY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = effectiveGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+      return effectiveGroundY;
+    };
+
+    if (occupyingElevatedSurface) {
+      tracker.elevatedGroundExitSince = null;
+      if (tracker.prevGroundY !== null && tracker.prevGroundY <= 2.2) {
+        tracker.elevatedGroundEnteredFromBelow = true;
+        if (
+          tracker.prevGroundY <= 0.001
+            ? tracker.prevVy === null || tracker.prevVy <= 5.0
+            : tracker.prevVy === null || Math.abs(tracker.prevVy) <= 2.0
+        ) {
+          tracker.elevatedFromFlatEntry = true;
+        }
+        if (safeVy < 10.0 || (tracker.prevGroundY > 0.001 && (tracker.prevVy === null || tracker.prevVy < 9.5))) {
+          tracker.elevatedFromLowVy = true;
+        }
+        if (safeVy < 11.5 || (tracker.prevGroundY > 0.001 && (tracker.prevVy === null || tracker.prevVy < 12.0))) {
+          tracker.elevatedFromSubSugarVy = true;
+        }
+      }
+      let latchElevated =
+        tracker.elevatedGroundLatched ||
+        (nowMs < (tracker.elevatedGroundCooldownUntil || 0) &&
+          (tracker.prevY === null || tracker.prevY < effectiveGroundY - 0.3 || tracker.prevVy === null || tracker.prevVy > -5.0));
+      if (
+        !latchElevated &&
+        tracker.prevGroundY !== null &&
+        effectiveGroundY > tracker.prevGroundY + 0.6 &&
+        (tracker.prevY === null || tracker.prevY < effectiveGroundY - 0.3)
+      ) {
+        const minRampDxz = (effectiveGroundY - tracker.prevGroundY) * 2.95;
+        if (dxz === null || dxz < minRampDxz) {
+          latchElevated = true;
+        }
+      }
+      if (!latchElevated && safeX !== null && safeZ !== null) {
+        const anchorX = tracker.elevatedGroundAnchorX;
+        const anchorZ = tracker.elevatedGroundAnchorZ;
+        const statSince = tracker.elevatedGroundStationarySince;
+        if (anchorX === null || anchorZ === null || statSince === null) {
+          tracker.elevatedGroundAnchorX = safeX;
+          tracker.elevatedGroundAnchorZ = safeZ;
+          tracker.elevatedGroundStationarySince = nowMs;
+        } else {
+          const anchorDist = Math.hypot(safeX - anchorX, safeZ - anchorZ);
+          if (anchorDist >= 0.15) {
+            tracker.elevatedGroundAnchorX = safeX;
+            tracker.elevatedGroundAnchorZ = safeZ;
+            tracker.elevatedGroundStationarySince = nowMs;
+          } else if (nowMs - statSince >= 250) {
+            latchElevated = true;
+          }
+        }
+      }
+      if (!latchElevated) {
+        const elSince = tracker.elevatedGroundSince !== null ? tracker.elevatedGroundSince : nowMs;
+        const wasTrackingElevated =
+          (tracker.prevGroundY !== null && tracker.prevGroundY > 2.2) ||
+          tracker.elevatedGroundSince !== null;
+        const nextDist = wasTrackingElevated ? (tracker.elevatedGroundDist || 0) + (dxz || 0) : 0;
+        if (tracker.elevatedGroundSince === null) tracker.elevatedGroundSince = elSince;
+        tracker.elevatedGroundDist = nextDist;
+        if (nowMs - elSince > 5000 || nextDist > 16.0) {
+          latchElevated = true;
+        }
+      }
+      if (latchElevated) {
+        tracker.elevatedGroundLatched = true;
+        tracker.elevatedGroundCooldownUntil = nowMs + 1000;
+        effectiveGroundY = 0;
+        return latchHoverClamp();
+      }
+    } else {
+      if (effectiveGroundY > 2.2 && (tracker.elevatedGroundLatched || nowMs < (tracker.elevatedGroundCooldownUntil || 0))) {
+        effectiveGroundY = 0;
+      }
+      const hasElevatedState =
+        tracker.elevatedGroundSince !== null ||
+        tracker.elevatedGroundLatched ||
+        tracker.elevatedGroundEnteredFromBelow ||
+        tracker.elevatedFromFlatEntry ||
+        tracker.elevatedFromLowVy ||
+        (tracker.elevatedGroundDist || 0) > 0;
+      if (effectiveGroundY <= 0.1) {
+        if (hasElevatedState) {
+          const isBallisticExit = clampedY > effectiveGroundY + 0.4 && safeVy >= 3.0;
+          if (
+            tracker.elevatedGroundLatched ||
+            (tracker.elevatedGroundSince !== null && !tracker.wasBallistic && !isBallisticExit) ||
+            tracker.elevatedFromFlatEntry ||
+            tracker.elevatedFromLowVy
+          ) {
+            tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+          }
+          tracker.elevatedGroundSince = null;
+          tracker.elevatedGroundDist = 0;
+          tracker.elevatedGroundStationarySince = null;
+          tracker.elevatedGroundAnchorX = null;
+          tracker.elevatedGroundAnchorZ = null;
+          tracker.elevatedGroundExitSince = null;
+          tracker.elevatedGroundLatched = false;
+          tracker.elevatedGroundEnteredFromBelow = false;
+          tracker.elevatedFromFlatEntry = false;
+          tracker.elevatedFromLowVy = false;
+          tracker.elevatedFromSubSugarVy = false;
+        }
+      } else if (effectiveGroundY <= 2.2 && hasElevatedState) {
+        const exitSince = tracker.elevatedGroundExitSince !== null ? tracker.elevatedGroundExitSince : nowMs;
+        const nextDist = (tracker.elevatedGroundDist || 0) + (dxz || 0);
+        if (tracker.elevatedGroundExitSince === null) tracker.elevatedGroundExitSince = exitSince;
+        tracker.elevatedGroundDist = nextDist;
+        if (nowMs - exitSince >= 400) {
+          if (tracker.elevatedGroundSince !== null || tracker.elevatedGroundLatched) {
+            tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+          }
+          tracker.elevatedGroundSince = null;
+          tracker.elevatedGroundDist = 0;
+          tracker.elevatedGroundStationarySince = null;
+          tracker.elevatedGroundAnchorX = null;
+          tracker.elevatedGroundAnchorZ = null;
+          tracker.elevatedGroundExitSince = null;
+          tracker.elevatedGroundLatched = false;
+          tracker.elevatedGroundEnteredFromBelow = false;
+          tracker.elevatedFromFlatEntry = false;
+          tracker.elevatedFromLowVy = false;
+          tracker.elevatedFromSubSugarVy = false;
+        } else if (
+          tracker.elevatedGroundLatched ||
+          nowMs < (tracker.elevatedGroundCooldownUntil || 0) ||
+          (tracker.elevatedGroundSince !== null && (nowMs - tracker.elevatedGroundSince > 5000 || nextDist > 16.0))
+        ) {
+          tracker.elevatedGroundLatched = true;
+          tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+          effectiveGroundY = 0;
+          if (clampedY > 2.2) {
+            return latchHoverClamp();
+          }
+        }
+      }
+    }
+
+    if (claimedFlying) {
+      return latchHoverClamp();
+    }
+    const onRampSurface =
+      effectiveGroundY > 0.001 &&
+      !(effectiveGroundY > 2.2 && !tracker.elevatedGroundEnteredFromBelow && safeVy > 8.0 && (tracker.prevY === null || tracker.prevY < effectiveGroundY - 0.3)) &&
+      !(effectiveGroundY > 2.2 && safeVy > 30.5) &&
+      (clampedY <= effectiveGroundY + 0.05 || (clampedY <= effectiveGroundY + 0.15 && safeVy >= -1.5));
+    const onGroundSurface = (clampedY <= effectiveGroundY + 0.4 && Math.abs(safeVy) < 1.5) || onRampSurface;
+
+    if (tracker.hoverClamped) {
+      if (effectiveGroundY > (tracker.prevGroundY ?? 0) + 0.5) {
+        effectiveGroundY = Math.max(0, tracker.prevGroundY ?? 0);
+      }
+      if (onGroundSurface && Math.abs(safeVy) < 1.5) {
+        if (tracker.groundedSince === null) {
+          tracker.groundedSince = nowMs;
+        }
+        if (nowMs - tracker.groundedSince >= 300) {
+          tracker.hoverClamped = false;
+          tracker.airborneSince = null;
+          tracker.wasBallistic = false;
+          tracker.apexStartAt = null;
+          tracker.flatCount = 0;
+          tracker.oscCount = 0;
+          tracker.prevDir = 0;
+          tracker.vyFlipCount = 0;
+          tracker.negVyMinY = null;
+          tracker.posVyMaxY = null;
+          tracker.prevY = clampedY;
+          tracker.prevVy = safeVy;
+          tracker.prevGroundY = effectiveGroundY;
+          tracker.prevX = safeX;
+          tracker.prevZ = safeZ;
+          return clampedY;
+        }
+        tracker.prevY = clampedY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = effectiveGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+        return clampedY;
+      }
+      tracker.groundedSince = null;
+      tracker.prevY = effectiveGroundY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = effectiveGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+      return effectiveGroundY;
+    }
+
+    if (onGroundSurface) {
+      if (tracker.airborneSince === null) {
+        tracker.groundedSince = nowMs;
+        tracker.prevY = clampedY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = effectiveGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+        tracker.flatCount = 0;
+        tracker.oscCount = 0;
+        tracker.prevDir = 0;
+        tracker.vyFlipCount = 0;
+        tracker.wasBallistic = false;
+        tracker.apexStartAt = null;
+        tracker.negVyMinY = null;
+        tracker.posVyMaxY = null;
+        return clampedY;
+      }
+      if (tracker.groundedSince === null) {
+        tracker.groundedSince = nowMs;
+      }
+      const teleportDropToGround =
+        !onRampSurface &&
+        tracker.prevY !== null &&
+        tracker.prevY > effectiveGroundY + 2.0 &&
+        tracker.prevVy !== null &&
+        tracker.prevVy > -1.5 &&
+        Math.abs(safeVy) < 1.5;
+      if (teleportDropToGround) {
+        return latchHoverClamp();
+      }
+      const genuineGroundTouch =
+        clampedY <= effectiveGroundY + 0.35 &&
+        tracker.flatCount === 0 &&
+        tracker.prevY !== null &&
+        tracker.prevY <= effectiveGroundY + 8.5 &&
+        !(tracker.prevY > effectiveGroundY + 2.0 && tracker.prevVy !== null && tracker.prevVy > -2.0) &&
+        ((Math.abs(safeVy) < 1.5 &&
+          (tracker.prevVy === null || tracker.prevVy <= 0 || tracker.prevY <= effectiveGroundY + 0.4)) ||
+          (onRampSurface &&
+            (tracker.prevVy === null ||
+              tracker.prevVy <= 0 ||
+              tracker.prevY <= (tracker.prevGroundY ?? effectiveGroundY) + 0.4)));
+      if (nowMs - tracker.groundedSince >= 300 || genuineGroundTouch) {
+        tracker.airborneSince = null;
+        tracker.wasBallistic = false;
+        tracker.apexStartAt = null;
+        tracker.flatCount = 0;
+        tracker.oscCount = 0;
+        tracker.prevDir = 0;
+        tracker.vyFlipCount = 0;
+      }
+      tracker.apexStartAt = null;
+      tracker.negVyMinY = null;
+      tracker.posVyMaxY = null;
+      tracker.prevY = clampedY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = effectiveGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+      return clampedY;
+    }
+
+    tracker.groundedSince = null;
+
+    if (tracker.airborneSince === null) {
+      tracker.airborneSince = nowMs;
+    }
+    const airborneMs = nowMs - tracker.airborneSince;
+
+    if (
+      (safeVy >= 3.0 && (tracker.prevY === null || clampedY >= tracker.prevY - 0.05)) ||
+      (tracker.prevVy !== null && tracker.prevVy >= 3.0 && tracker.prevY !== null && clampedY >= tracker.prevY - 0.05)
+    ) {
+      tracker.wasBallistic = true;
+    }
+
+    if (safeVy < -1.0) {
+      tracker.negVyMinY = tracker.negVyMinY === null ? clampedY : Math.min(tracker.negVyMinY, clampedY);
+    } else {
+      tracker.negVyMinY = null;
+    }
+    if (safeVy > 1.0) {
+      tracker.posVyMaxY = tracker.posVyMaxY === null ? clampedY : Math.max(tracker.posVyMaxY, clampedY);
+    } else {
+      tracker.posVyMaxY = null;
+    }
+
+    const isGroundRebound =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      clampedY <= effectiveGroundY + 0.05 &&
+      tracker.prevVy < 0 &&
+      safeVy > 0 &&
+      safeVy <= 8.0;
+
+    if (safeVy > 38) {
+      return latchHoverClamp();
+    }
+    if (!isGroundRebound && tracker.prevVy !== null && tracker.prevVy < -1.0 && safeVy > 1.0) {
+      if (safeVy - tracker.prevVy > 36 || (tracker.vyFlipCount || 0) >= 1) {
+        return latchHoverClamp();
+      }
+      tracker.vyFlipCount = (tracker.vyFlipCount || 0) + 1;
+    }
+    const effPrevVy = tracker.prevVy !== null && tracker.prevVy > 0 ? Math.min(35, tracker.prevVy) : 0;
+    const apexHeadroom =
+      effPrevVy > 0
+        ? (effPrevVy * effPrevVy) / (2 * 38 * gravityMult) + 0.2
+        : 0.15;
+    const antiGravity =
+      (safeVy < -1.0 &&
+        tracker.prevY !== null &&
+        (clampedY > tracker.prevY + apexHeadroom ||
+          (tracker.negVyMinY !== null && clampedY > tracker.negVyMinY + 0.15))) ||
+      (safeVy > 1.0 &&
+        clampedY > effectiveGroundY + 0.4 &&
+        tracker.prevY !== null &&
+        ((tracker.prevVy !== null && tracker.prevVy >= 0 && clampedY < tracker.prevY - 0.15) ||
+          (tracker.posVyMaxY !== null && clampedY < tracker.posVyMaxY - 0.15)));
+    if (antiGravity) {
+      return latchHoverClamp();
+    }
+
+    if (isGroundRebound) {
+      tracker.oscCount = 0;
+      tracker.prevDir = 0;
+    } else {
+      const dy = tracker.prevY !== null ? clampedY - tracker.prevY : 0;
+      const dir = dy > 0.05 ? 1 : dy < -0.05 ? -1 : 0;
+      if (dir !== 0) {
+        if (tracker.prevDir !== 0 && dir !== tracker.prevDir) {
+          tracker.oscCount += 1;
+        }
+        tracker.prevDir = dir;
+      }
+      if (tracker.oscCount >= 2) {
+        return latchHoverClamp();
+      }
+    }
+
+    const prevOnGroundSurface =
+      tracker.prevGroundY !== null &&
+      tracker.prevY !== null &&
+      tracker.prevY <= tracker.prevGroundY + 0.4;
+    const prevOnRampSurface =
+      prevOnGroundSurface && tracker.prevGroundY > 0.001;
+
+    if (
+      !tracker.wasBallistic &&
+      safeVy < 0 &&
+      prevOnGroundSurface &&
+      (tracker.prevGroundY > effectiveGroundY + 0.2 || clampedY <= effectiveGroundY + 2.0) &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0 &&
+      clampedY <= tracker.prevY &&
+      tracker.prevVy - safeVy >=
+        Math.max(
+          0.01,
+          38 * gravityMult * (Math.max(0, (tracker.prevY - clampedY) - Math.max(0, tracker.prevGroundY - effectiveGroundY)) / Math.max(0.2, Math.abs(safeVy))) * 0.4
+        )
+    ) {
+      tracker.wasBallistic = true;
+    }
+
+    const prevFlatGroundSurface =
+      prevOnGroundSurface &&
+      !prevOnRampSurface &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0;
+    const hasRampCrossDistance =
+      tracker.prevX !== null &&
+      tracker.prevZ !== null &&
+      safeX !== null &&
+      safeZ !== null &&
+      Math.hypot(safeX - tracker.prevX, safeZ - tracker.prevZ) >= 12.0;
+    const flatRampSkipAllowed =
+      prevFlatGroundSurface &&
+      (onRampSurface || (hasRampCrossDistance && nowMs >= (tracker.flatSkipCooldownUntil || 0))) &&
+      clampedY <= (tracker.prevGroundY ?? 0) + 5.75 &&
+      safeVy >= 12.0 &&
+      safeVy <= 34.35 &&
+      (clampedY <= 4.64 || safeVy <= 33.25);
+    const lipBoost = isRunner ? 4.5 : 0;
+    const maxPossibleRampVy = 30.0 + lipBoost;
+    const maxRampEnergy = 5.0 + (maxPossibleRampVy * maxPossibleRampVy) / (2 * 38 * gravityMult) + 0.15;
+    const curEnergy = clampedY + (Math.max(0, safeVy) * Math.max(0, safeVy)) / (2 * 38 * gravityMult);
+    const prevGy = tracker.prevGroundY ?? 0;
+    const remRampH = Math.max(0, 5.0 - prevGy);
+    const sugarGainPossible =
+      remRampH > 0.05 &&
+      !prevElevatedFromLowVy &&
+      !prevElevatedFromSubSugarVy &&
+      (!prevElevatedFromFlat || (remRampH >= 1.4 && dxz !== null && dxz >= 14.5));
+    const rampMaxExitVy = Math.min(
+      maxPossibleRampVy,
+      sugarGainPossible ? maxPossibleRampVy : Math.max(1.5, tracker.prevVy ?? 0) + lipBoost
+    );
+    const enforceRampLaunchBounds = prevGy > 2.2 || clampedY > prevGy + 0.5 || safeVy > 8.0;
+    const prevLowRampLaunch =
+      prevGy <= 2.2 &&
+      !onGroundSurface &&
+      clampedY > effectiveGroundY + 0.4 &&
+      (clampedY > prevGy + 0.5 || safeVy > 8.0);
+    const validPrevOnRamp =
+      prevOnRampSurface &&
+      !(tracker.prevVy !== null && tracker.prevVy <= 2.0 && safeVy > 8.0) &&
+      !(prevGy > 2.2 && !prevElevatedEnteredFromBelow && safeVy > 5.0) &&
+      !(enforceRampLaunchBounds && curEnergy > maxRampEnergy) &&
+      !(enforceRampLaunchBounds && safeVy > (prevGy > 2.2 ? rampMaxExitVy : maxPossibleRampVy) + 0.25) &&
+      !(
+        prevLowRampLaunch &&
+        (nowMs < (tracker.flatSkipCooldownUntil || 0) ||
+          (prevGy <= 0.5 ? dxz === null || dxz < 12.0 : dxz === null || dxz < 7.0) ||
+          (tracker.prevVy !== null && tracker.prevVy < 5.0))
+      );
+    const prevGroundSurface = validPrevOnRamp || prevFlatGroundSurface;
+    const maxRampClimbReach = dxz !== null ? Math.min(5.0, prevGy + dxz * 0.36) : prevGy;
+    const baseY = validPrevOnRamp ? Math.max(tracker.prevY, maxRampClimbReach) : tracker.prevY;
+    const maxExitVy = prevGroundSurface
+      ? validPrevOnRamp && enforceRampLaunchBounds && tracker.prevVy !== null
+        ? prevGy > 2.2
+          ? rampMaxExitVy
+          : maxPossibleRampVy
+        : Math.min(35, Math.max(1.5, safeVy) + 38 * gravityMult * 0.35)
+      : Math.min(35, tracker.prevVy ?? 0);
+    const upwardHeightTol =
+      (prevFlatGroundSurface && safeVy > 1.5) || (validPrevOnRamp && enforceRampLaunchBounds) ? 0.1 : 0.5;
+    const rawUpwardEnergyViolation =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      (prevOnGroundSurface || prevGroundSurface || tracker.prevVy > 0) &&
+      clampedY > baseY + upwardHeightTol &&
+      (prevOnGroundSurface
+        ? true
+        : (Math.abs(safeVy) < 1.5 || tracker.prevY <= (tracker.prevGroundY ?? 0) + 0.4)) &&
+      maxExitVy * maxExitVy - Math.max(0, safeVy) * Math.max(0, safeVy) <
+        2 * 38 * gravityMult * (clampedY - baseY) * 0.90 - 1.5;
+    const upwardEnergyViolation = rawUpwardEnergyViolation && !flatRampSkipAllowed;
+    if (
+      !upwardEnergyViolation &&
+      ((rawUpwardEnergyViolation && flatRampSkipAllowed && !onRampSurface) ||
+        (validPrevOnRamp && prevLowRampLaunch))
+    ) {
+      tracker.flatSkipCooldownUntil = nowMs + 1000;
+    }
+    const downwardApexDrop =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0 &&
+      clampedY < tracker.prevY - 1.0 &&
+      Math.abs(safeVy) < 1.5;
+    if (upwardEnergyViolation || downwardApexDrop) {
+      return latchHoverClamp();
+    }
+
+    let inBallisticApex = false;
+    if (Math.abs(safeVy) < 1.5) {
+      if (tracker.wasBallistic && clampedY <= effectiveGroundY + 45.0) {
+        if (tracker.apexStartAt === null) {
+          tracker.apexStartAt = nowMs;
+        }
+        if (nowMs - tracker.apexStartAt <= maxApexMs) {
+          inBallisticApex = true;
+        } else {
+          return latchHoverClamp();
+        }
+      } else {
+        return latchHoverClamp();
+      }
+    } else {
+      tracker.apexStartAt = null;
+    }
+
+    const absDy = tracker.prevY !== null ? Math.abs(clampedY - tracker.prevY) : Infinity;
+    const avgVy =
+      tracker.prevVy !== null
+        ? (Math.abs(tracker.prevVy) + Math.abs(safeVy)) * 0.5
+        : Math.abs(safeVy);
+    const impliedDt = absDy / Math.max(1.0, avgVy);
+    const minExpectedDv = Math.max(0.015, Math.min(25.0, 38 * gravityMult * impliedDt * 0.4));
+    const notDecelerating = tracker.prevVy !== null && tracker.prevVy - safeVy < minExpectedDv;
+    const sameSign =
+      tracker.prevVy !== null &&
+      ((tracker.prevVy > 1.5 && safeVy > 1.5) || (tracker.prevVy < -1.5 && safeVy < -1.5));
+    const upperDt = sameSign
+      ? (absDy + 0.01) / Math.max(1.0, Math.min(Math.abs(tracker.prevVy), Math.abs(safeVy)))
+      : Infinity;
+    const dv = tracker.prevVy !== null ? tracker.prevVy - safeVy : 0;
+    const prevWasAirborne =
+      tracker.prevY !== null &&
+      tracker.prevGroundY !== null &&
+      tracker.prevY > tracker.prevGroundY + 0.4;
+    const energyViolation =
+      sameSign &&
+      prevWasAirborne &&
+      absDy >= 0.5 &&
+      (safeVy > 1.5
+        ? tracker.prevVy * tracker.prevVy - safeVy * safeVy <
+          2 * 38 * gravityMult * absDy * 0.90 - 1.5
+        : safeVy * safeVy - tracker.prevVy * tracker.prevVy <
+          2 * 38 * gravityMult * absDy * 0.80 - 2.0);
+    const implausiblyTinyStep =
+      sameSign &&
+      (upperDt < 0.0025 ||
+        dv > Math.max(0.12, 38 * gravityMult * upperDt * 2.5) ||
+        energyViolation ||
+        (absDy < 0.008 && Math.abs(safeVy) >= 2.8 && Math.abs(tracker.prevVy) >= 2.8 && clampedY < 44.9));
+    const rampTransition =
+      prevOnRampSurface &&
+      tracker.prevVy !== null &&
+      safeVy > tracker.prevVy &&
+      clampedY > tracker.prevY;
+    const isFlat =
+      !isGroundRebound &&
+      !inBallisticApex &&
+      !rampTransition &&
+      tracker.prevY !== null &&
+      ((absDy < 0.004 && Math.abs(dv) < 0.5) || notDecelerating || implausiblyTinyStep);
+    tracker.flatCount = isFlat ? tracker.flatCount + 1 : 0;
+    if ((clampedY > effectiveGroundY + 2.5 && airborneMs > maxAirborneMs) || tracker.flatCount >= 2) {
+      return latchHoverClamp();
+    }
+
+    tracker.prevY = clampedY;
+    tracker.prevVy = safeVy;
+    tracker.prevGroundY = effectiveGroundY;
+    tracker.prevX = safeX;
+    tracker.prevZ = safeZ;
+    return clampedY;
+  }
+
   function serializeRoomPlayer(client, spawnIndex = 0) {
     const room = client.roomCode ? rooms.get(client.roomCode) : null;
     const rules = room?.settings?.lobbyRules || {};
     const isHost = Boolean(room && room.hostId === client.id);
+    const matchPart = isRoomMatchActive(room) ? room?.match?.participants?.get(client.id) : null;
+    const rawRole = matchPart?.playerRole || client.profile.playerRole || 'runner';
     const effectiveRole =
       rules.allowPlayerCops === false && !isHost
         ? 'runner'
-        : client.profile.playerRole === 'cop'
+        : rawRole === 'cop'
           ? 'cop'
           : 'runner';
-    const effectiveCopVeh = VALID_COP_VEHICLE_IDS.has(client.profile.copVehicleId)
-      ? client.profile.copVehicleId
+    const rawCopVeh = matchPart?.copVehicleId || client.profile.copVehicleId || 'cop_heli';
+    const effectiveCopVeh = COP_VEHICLE_ID_SET.has(rawCopVeh)
+      ? rawCopVeh
       : 'cop_heli';
     const effectiveMode =
       effectiveRole === 'cop'
@@ -391,7 +1277,9 @@ export function createSmashyServer() {
     const effectiveVeh =
       rules.allowCarChoice === false
         ? rules.universalVehicleId || 'sedan'
-        : client.profile.vehicleId;
+        : RACER_VEHICLE_ID_SET.has(client.profile.vehicleId)
+          ? client.profile.vehicleId
+          : 'sedan';
     const allowPhoto = rules.allowCustomPhotos !== false;
     return {
       id: client.id,
@@ -440,7 +1328,7 @@ export function createSmashyServer() {
       const liveSurvival = p.alive ? Math.max(p.survivalTime, elapsedSec) : p.survivalTime;
       return {
         ...p,
-        survivalTime: Number(liveSurvival.toFixed(2)),
+        survivalTime: Number(clampNum(liveSurvival, 0, 86400, 0).toFixed(2)),
       };
     });
 
@@ -476,9 +1364,9 @@ export function createSmashyServer() {
       accentColor: p.accentColor,
       avatarId: p.avatarId,
       alive: p.alive,
-      survivalTime: p.survivalTime,
-      score: Math.round(p.score || 0),
-      copsWrecked: p.copsWrecked || 0,
+      survivalTime: Number(clampNum(p.survivalTime, 0, 86400, 0).toFixed(2)),
+      score: Math.round(clampNum(p.score, 0, 10000000, 0)),
+      copsWrecked: Math.round(clampNum(p.copsWrecked, 0, 100000, 0)),
       eliminatedReason: p.eliminatedReason,
       killerName: p.killerName,
       killerId: p.killerId || null,
@@ -517,7 +1405,12 @@ export function createSmashyServer() {
       .reduce((mx, p) => Math.max(mx, p.survivalTime || 0), 0);
     const elapsedSec = Math.max(0, (Date.now() - room.match.liveStartAt) / 1000);
     for (const survivor of alive) {
-      survivor.survivalTime = Math.max(survivor.survivalTime || 0, elapsedSec, maxEliminatedTime + 0.05);
+      survivor.survivalTime = clampNum(
+        Math.max(survivor.survivalTime || 0, elapsedSec, maxEliminatedTime + 0.05),
+        0,
+        86400,
+        0
+      );
     }
 
     room.match.finished = true;
@@ -543,6 +1436,8 @@ export function createSmashyServer() {
   }
 
   function removeClientFromRoom(client) {
+    client._airborneState = null;
+    client._lastPos = null;
     if (!client.roomCode) return;
     const room = rooms.get(client.roomCode);
     client.roomCode = null;
@@ -580,9 +1475,14 @@ export function createSmashyServer() {
       if (part && part.alive) {
         part.alive = false;
         part.eliminatedReason = 'disconnected';
-        part.survivalTime = Math.max(
-          part.survivalTime || 0,
-          Math.max(0, (Date.now() - room.match.liveStartAt) / 1000)
+        part.survivalTime = clampNum(
+          Math.max(
+            part.survivalTime || 0,
+            Math.max(0, (Date.now() - room.match.liveStartAt) / 1000)
+          ),
+          0,
+          86400,
+          0
         );
         broadcastRoom(room, {
           type: 'player_eliminated',
@@ -630,7 +1530,7 @@ export function createSmashyServer() {
         removeClientFromRoom(client);
         Object.assign(client.profile, sanitizeProfile(msg.profile || msg, client.profile.name));
         const code = generateRoomCode();
-        const settings = sanitizeRoomSettings(defaultRoomSettings(), msg.settings || {});
+        const settings = sanitizeRoomSettingsSafe(createDefaultRoomSettings(), msg.settings);
         const room = {
           code,
           hostId: client.id,
@@ -668,6 +1568,14 @@ export function createSmashyServer() {
         }
         if (room.clients.size >= MAX_ROOM_PLAYERS && !room.clients.has(client.id)) {
           sendJson(client, { type: 'error', code: 'ROOM_FULL', message: `Room "${rawCode}" is full (max 16).` });
+          return;
+        }
+        if (isRoomMatchActive(room) && !room.match?.participants?.has(client.id)) {
+          sendJson(client, {
+            type: 'error',
+            code: 'MATCH_IN_PROGRESS',
+            message: `Room "${rawCode}" already has a match in progress.`,
+          });
           return;
         }
 
@@ -718,11 +1626,16 @@ export function createSmashyServer() {
 
       case 'update_profile': {
         const patch = sanitizeProfile(msg.profile || msg, client.profile.name);
-        Object.assign(client.profile, patch);
         if (client.roomCode) {
           const room = rooms.get(client.roomCode);
+          if (isRoomMatchActive(room)) {
+            delete patch.playerRole;
+            delete patch.copVehicleId;
+          }
+          Object.assign(client.profile, patch);
           if (room) broadcastRoomState(room);
         } else {
+          Object.assign(client.profile, patch);
           sendJson(client, { type: 'profile_ack', profile: client.profile });
         }
         break;
@@ -735,7 +1648,8 @@ export function createSmashyServer() {
           sendJson(client, { type: 'error', code: 'NOT_HOST', message: 'Only the host can update room settings.' });
           return;
         }
-        room.settings = sanitizeRoomSettings(room.settings, msg.settings || msg);
+        const rawPatch = isPlainObj(msg.settings) ? msg.settings : msg;
+        room.settings = sanitizeRoomSettingsSafe(room.settings, rawPatch);
         broadcastRoom(room, {
           type: 'room_settings_updated',
           code: room.code,
@@ -769,10 +1683,17 @@ export function createSmashyServer() {
         }
 
         if (room.match?.countdownTimer) clearTimeout(room.match.countdownTimer);
-        const seed = Number.isFinite(Number(msg.seed))
-          ? Math.floor(Math.abs(Number(msg.seed)))
-          : Math.floor(100000 + Math.random() * 900000);
-        room.settings.worldSeed = seed;
+        const rawSeed =
+          msg.seed !== undefined && msg.seed !== null && msg.seed !== ''
+            ? Number(msg.seed)
+            : NaN;
+        const parsedSeed = Number.isFinite(rawSeed) ? Math.floor(Math.abs(rawSeed)) : 0;
+        const candidateSeed =
+          parsedSeed > 0
+            ? Math.min(2147483647, parsedSeed)
+            : Math.floor(100000 + Math.random() * 900000);
+        room.settings = sanitizeRoomSettingsSafe(room.settings, { worldSeed: candidateSeed });
+        const seed = room.settings.worldSeed;
         room.state = 'countdown';
 
         const countdownSec = 3;
@@ -785,7 +1706,10 @@ export function createSmashyServer() {
         let initialRunners = 0;
         let initialCops = 0;
         for (const member of room.clients.values()) {
+          member._airborneState = null;
           const spawnIndex = idx++;
+          member._spawnIndex = spawnIndex;
+          member._lastPos = getSpawnGridPos(spawnIndex);
           const serializedPlayer = serializeRoomPlayer(member, spawnIndex);
           if (serializedPlayer.playerRole === 'cop') initialCops++;
           else initialRunners++;
@@ -854,53 +1778,127 @@ export function createSmashyServer() {
         if (!client.roomCode) return;
         const room = rooms.get(client.roomCode);
         if (!room) return;
+        const matchActive = isRoomMatchActive(room);
+        if (matchActive && !room.match?.participants?.has(client.id)) return;
 
-        const st = msg.state && typeof msg.state === 'object' ? msg.state : msg;
+        const st = isPlainObj(msg.state) ? msg.state : isPlainObj(msg) ? msg : {};
         const rules = room.settings?.lobbyRules || {};
         const isHost = room.hostId === client.id;
-        const rawRole = st.playerRole || client.profile.playerRole || 'runner';
+        const matchPart = matchActive ? room.match?.participants?.get(client.id) : null;
+        const rawRole = matchPart?.playerRole || client.profile.playerRole || 'runner';
         const effectiveRole = rules.allowPlayerCops === false && !isHost ? 'runner' : rawRole === 'cop' ? 'cop' : 'runner';
-        const rawCopVeh = st.copVehicleId || client.profile.copVehicleId || 'cop_heli';
+        const rawCopVeh = matchPart?.copVehicleId || client.profile.copVehicleId || 'cop_heli';
+        const effectiveCopVeh = COP_VEHICLE_ID_SET.has(rawCopVeh)
+          ? rawCopVeh
+          : COP_VEHICLE_ID_SET.has(client.profile.copVehicleId)
+            ? client.profile.copVehicleId
+            : 'cop_heli';
+        const rawMode = st.characterMode;
+        const validRawMode =
+          rawMode === 'car_driver' || rawMode === 'photo_car' || rawMode === 'runner'
+            ? rawMode
+            : client.profile.characterMode || 'car_driver';
+        const effectiveMode =
+          effectiveRole === 'cop'
+            ? 'car_driver'
+            : rules.allowModeChoice === false
+              ? rules.universalCharacterMode || 'car_driver'
+              : validRawMode;
+        const rawVeh = st.vehicleId;
+        const validRawVeh =
+          typeof rawVeh === 'string' && RACER_VEHICLE_ID_SET.has(rawVeh)
+            ? rawVeh
+            : RACER_VEHICLE_ID_SET.has(client.profile.vehicleId)
+              ? client.profile.vehicleId
+              : 'sedan';
+        const effectiveVeh =
+          rules.allowCarChoice === false ? rules.universalVehicleId || 'sedan' : validRawVeh;
+        const allowPhoto = rules.allowCustomPhotos !== false;
+        const effectiveAvatarId = allowPhoto
+          ? typeof st.avatarId === 'string'
+            ? st.avatarId.slice(0, 48)
+            : client.profile.avatarId || client.id
+          : 'default_hero';
+        const safeAngle = clampNum(st.angle, -1000, 1000, 0);
+        const safeTurret = clampNum(st.turretAngle, -1000, 1000, safeAngle);
+        const safeMaxHp = clampNum(st.maxHp, 1, 5000, 100);
+        const safeHp = clampNum(st.hp, 0, safeMaxHp, safeMaxHp);
+        const isFlying = effectiveRole === 'cop' && effectiveCopVeh === 'cop_heli';
+        const safeGroundY = isFlying
+          ? clampNum(st.groundY, -20, 45, 0)
+          : clampNum(st.groundY, -5, 5.05, 0);
+        const safeVy = clampNum(st.vy, -400, 400, 0);
+        const rawY = clampNum(st.y, -200, 1000, 0);
+        const safeY = isFlying
+          ? rawY
+          : resolveNonFlyingServerY(
+              client,
+              rawY,
+              safeVy,
+              safeGroundY,
+              Boolean(st.flying),
+              st.x,
+              st.z,
+              effectiveRole !== 'cop' && effectiveMode === 'runner'
+            );
+        const isMatchLive = Boolean(
+          room.match &&
+            room.state !== 'countdown' &&
+            room.match.liveStartAt > 0 &&
+            Date.now() >= room.match.liveStartAt
+        );
+        const maxAllowedSurvival = isMatchLive
+          ? Math.min(86400, Math.max(0, (Date.now() - room.match.liveStartAt) / 1000) + 2.0)
+          : 0;
+        const activeMatchPart = room.match?.participants?.get(client.id) || null;
         const cleanState = {
           id: client.id,
           playerId: client.id,
           name: client.profile.name,
           playerRole: effectiveRole,
-          copVehicleId: VALID_COP_VEHICLE_IDS.has(rawCopVeh) ? rawCopVeh : 'cop_heli',
-          flying: effectiveRole === 'cop' && Boolean(st.flying),
-          groundY: Number(st.groundY) || 0,
-          turretAngle: Number(st.turretAngle) || Number(st.angle) || 0,
-          copMissileCooldown: Math.max(0, Number(st.copMissileCooldown) || 0),
-          characterMode: st.characterMode || client.profile.characterMode,
-          vehicleId: st.vehicleId || client.profile.vehicleId,
-          primaryColor: st.primaryColor || client.profile.primaryColor,
-          accentColor: st.accentColor || client.profile.accentColor,
-          avatarId: st.avatarId || client.profile.avatarId || client.id,
-          x: Number(st.x) || 0,
-          y: Number(st.y) || 0,
-          z: Number(st.z) || 0,
-          vx: Number(st.vx) || 0,
-          vy: Number(st.vy) || 0,
-          vz: Number(st.vz) || 0,
-          angle: Number(st.angle) || 0,
-          speed: Number(st.speed) || 0,
+          copVehicleId: effectiveCopVeh,
+          flying: isFlying,
+          groundY: safeGroundY,
+          turretAngle: safeTurret,
+          copMissileCooldown: clampNum(st.copMissileCooldown, 0, 60, 0),
+          characterMode: effectiveMode,
+          vehicleId: effectiveVeh,
+          primaryColor:
+            typeof st.primaryColor === 'string' ? st.primaryColor.slice(0, 16) : client.profile.primaryColor,
+          accentColor:
+            typeof st.accentColor === 'string' ? st.accentColor.slice(0, 16) : client.profile.accentColor,
+          avatarId: effectiveAvatarId,
+          x: clampNum(st.x, -5000, 5000, 0),
+          y: safeY,
+          z: clampNum(st.z, -5000, 5000, 0),
+          vx: clampNum(st.vx, -400, 400, 0),
+          vy: safeVy,
+          vz: clampNum(st.vz, -400, 400, 0),
+          angle: safeAngle,
+          speed: clampNum(st.speed, -400, 400, 0),
           drifting: Boolean(st.drifting),
-          scale: Number(st.scale) || 1.0,
-          hp: Number.isFinite(Number(st.hp)) ? Number(st.hp) : 100,
-          maxHp: Number.isFinite(Number(st.maxHp)) ? Number(st.maxHp) : 100,
-          alive: st.alive !== false,
-          survivalTime: Math.max(0, Number(st.survivalTime) || 0),
-          stars: Number.isFinite(Number(st.stars)) ? Math.max(0, Math.min(5, Number(st.stars))) : 1,
-          score: Math.max(0, Number(st.score) || 0),
-          copsWrecked: Math.max(0, Number(st.copsWrecked) || 0),
-          activeBuffs: st.activeBuffs || null,
+          scale: clampNum(st.scale, 0.25, 10, 1.0),
+          hp: safeHp,
+          maxHp: safeMaxHp,
+          alive: activeMatchPart?.alive === false ? false : st.alive !== false,
+          survivalTime: clampNum(st.survivalTime, 0, maxAllowedSurvival, 0),
+          stars: clampNum(st.stars, 0, 5, 1),
+          score: clampNum(st.score, 0, 10000000, 0),
+          copsWrecked: clampNum(st.copsWrecked, 0, 100000, 0),
+          activeBuffs: sanitizeActiveBuffs(st.activeBuffs),
           sentAt: Date.now(),
         };
+        client._lastPos = { x: cleanState.x, z: cleanState.z };
 
         if (room.match && room.match.participants.has(client.id)) {
           const part = room.match.participants.get(client.id);
           if (part.alive) {
-            part.survivalTime = Math.max(part.survivalTime, cleanState.survivalTime);
+            part.survivalTime = clampNum(
+              Math.max(part.survivalTime, cleanState.survivalTime),
+              0,
+              maxAllowedSurvival,
+              0
+            );
             part.score = cleanState.score;
             part.copsWrecked = cleanState.copsWrecked;
             part.stars = cleanState.stars;
@@ -923,7 +1921,62 @@ export function createSmashyServer() {
         if (!client.roomCode) return;
         const room = rooms.get(client.roomCode);
         if (!room) return;
-        const evPayload = msg.event && typeof msg.event === 'object' ? msg.event : msg;
+        if (isRoomMatchActive(room) || room.match) {
+          const part = room.match?.participants?.get(client.id);
+          if (!part || part.alive === false) return;
+        }
+        const rawEv = isPlainObj(msg.event) ? msg.event : isPlainObj(msg) ? msg : null;
+        const evPayload = sanitizeAbilityEventPayload(rawEv);
+        if (!evPayload) return;
+        if (!isAbilityEnabledForEvent(room.settings, evPayload)) return;
+        const evId = evPayload.abilityId || evPayload.kind || evPayload.type;
+        if (evId === 'tactical_nuke') {
+          const tId = typeof evPayload.targetId === 'string' ? evPayload.targetId.trim() : '';
+          if (!tId || tId === String(client.id)) return;
+          if (isRoomMatchActive(room) || room.match) {
+            const tPart = room.match?.participants?.get(tId);
+            if (!tPart || tPart.alive === false) return;
+          } else if (!room.clients.has(tId)) {
+            return;
+          }
+          const tClient = room.clients.get(tId);
+          const tPos = tClient?._lastPos || getSpawnGridPos(room.match?.participants?.get(tId)?.spawnIndex ?? tClient?._spawnIndex ?? 0);
+          client._recentNukeTarget = { targetId: tId, x: tPos.x, z: tPos.z, at: Date.now() };
+        }
+        if (SPATIAL_ORIGIN_BOUNDED_ABILITIES.has(evId)) {
+          const matchPart = room.match?.participants?.get(client.id);
+          const refPos =
+            client._lastPos && Number.isFinite(client._lastPos.x) && Number.isFinite(client._lastPos.z)
+              ? client._lastPos
+              : getSpawnGridPos(matchPart?.spawnIndex ?? client._spawnIndex ?? 0);
+          if (Math.hypot(evPayload.x - refPos.x, evPayload.z - refPos.z) > 95) {
+            return;
+          }
+        }
+        if (evId === 'cop_missile' || evId === 'cop_siren_surge' || evId === 'cop_surge') {
+          const rules = room.settings?.lobbyRules || {};
+          const isHost = room.hostId === client.id;
+          const matchPart = room.match?.participants?.get(client.id);
+          const rawRole = matchPart?.playerRole || client.profile.playerRole || 'runner';
+          const effectiveRole =
+            rules.allowPlayerCops === false && !isHost
+              ? 'runner'
+              : rawRole === 'cop'
+                ? 'cop'
+                : 'runner';
+          const rawCopVeh = matchPart?.copVehicleId || client.profile.copVehicleId || 'cop_heli';
+          const effectiveCopVeh = COP_VEHICLE_ID_SET.has(rawCopVeh) ? rawCopVeh : 'cop_heli';
+          if (evId === 'cop_missile') {
+            if (effectiveRole !== 'cop' || (effectiveCopVeh !== 'cop_heli' && effectiveCopVeh !== 'cop_tank')) {
+              return;
+            }
+            evPayload.sourceUnit = effectiveCopVeh === 'cop_tank' ? 'tank' : 'heli';
+          } else {
+            if (effectiveRole !== 'cop' || (effectiveCopVeh !== 'cop_cruiser' && effectiveCopVeh !== 'cop_swat')) {
+              return;
+            }
+          }
+        }
         broadcastRoom(
           room,
           {
@@ -945,18 +1998,58 @@ export function createSmashyServer() {
         if (!client.roomCode) return;
         const room = rooms.get(client.roomCode);
         if (!room) return;
+        if (isRoomMatchActive(room) || room.match) {
+          const part = room.match?.participants?.get(client.id);
+          if (!part || part.alive === false) return;
+        }
+        if (room.settings?.lobbyRules?.pvpEnabled === false) return;
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId.trim().slice(0, 48) : '';
+        if (!targetId || targetId === String(client.id)) return;
+        if (isRoomMatchActive(room) || room.match) {
+          const tPart = room.match?.participants?.get(targetId);
+          if (!tPart || tPart.alive === false) return;
+        } else if (!room.clients.has(targetId)) {
+          return;
+        }
+        const cleanBump = clampPvpBumpPayload(msg);
+        if (!cleanBump) return;
         broadcastRoom(
           room,
           {
             type: 'pvp_bump',
             fromId: client.id,
             fromName: client.profile.name,
-            targetId: msg.targetId || null,
-            vx: Number(msg.vx) || 0,
-            vy: Number(msg.vy) || 0,
-            vz: Number(msg.vz) || 0,
-            spinOut: Number(msg.spinOut) || 0,
-            power: Boolean(msg.power),
+            targetId,
+            ...cleanBump,
+          },
+          client.id
+        );
+        break;
+      }
+
+      case 'building_damage': {
+        if (!client.roomCode) return;
+        const room = rooms.get(client.roomCode);
+        if (!room || !room.settings?.destructibleBuildingsEnabled) return;
+        if (isRoomMatchActive(room) || room.match) {
+          const part = room.match?.participants?.get(client.id);
+          if (!part || part.alive === false) return;
+        }
+        const clean = sanitizeBuildingDamagePayload(msg);
+        if (!clean) return;
+        const matchPart = room.match?.participants?.get(client.id);
+        const refPos =
+          client._lastPos && Number.isFinite(client._lastPos.x) && Number.isFinite(client._lastPos.z)
+            ? client._lastPos
+            : getSpawnGridPos(matchPart?.spawnIndex ?? client._spawnIndex ?? 0);
+        if (!isBuildingDamagePayloadInRange(clean, refPos, client._recentNukeTarget, room)) return;
+        broadcastRoom(
+          room,
+          {
+            type: 'building_damage',
+            playerId: client.id,
+            playerName: client.profile.name,
+            ...clean,
           },
           client.id
         );
@@ -1029,14 +2122,18 @@ export function createSmashyServer() {
         if (!client.roomCode) return;
         const room = rooms.get(client.roomCode);
         if (!room) return;
+        if (isRoomMatchActive(room) || room.match) {
+          const part = room.match?.participants?.get(client.id);
+          if (!part || part.alive === false) return;
+        }
         broadcastRoom(
           room,
           {
             type: 'horn_event',
             playerId: client.id,
             playerName: client.profile.name,
-            x: Number.isFinite(Number(msg.x)) ? Number(msg.x) : 0,
-            z: Number.isFinite(Number(msg.z)) ? Number(msg.z) : 0,
+            x: finiteOr(msg.x, 0),
+            z: finiteOr(msg.z, 0),
           },
           client.id
         );
@@ -1063,16 +2160,24 @@ export function createSmashyServer() {
         const killerId = typeof msg.killerId === 'string' && msg.killerId.trim()
           ? msg.killerId.trim().slice(0, 48)
           : null;
-        const elapsed = Math.max(0, (Date.now() - room.match.liveStartAt) / 1000);
-        const reportedSurvival = Number(msg.survivalTime);
-        const finalSurvival = Number.isFinite(reportedSurvival) && reportedSurvival > 0
+        const isMatchLive = Boolean(
+          room.state !== 'countdown' &&
+            room.match.liveStartAt > 0 &&
+            Date.now() >= room.match.liveStartAt
+        );
+        const elapsed = isMatchLive ? clampNum((Date.now() - room.match.liveStartAt) / 1000, 0, 86400, 0) : 0;
+        const maxAllowedSurvival = isMatchLive ? Math.min(86400, elapsed + 2.0) : 0;
+        const reportedSurvival = clampNum(msg.survivalTime, 0, maxAllowedSurvival, 0);
+        const finalSurvival = reportedSurvival > 0
           ? reportedSurvival
-          : Math.max(part.survivalTime, elapsed);
+          : Math.min(maxAllowedSurvival, Math.max(part.survivalTime, elapsed));
 
         part.alive = false;
-        part.survivalTime = Number(finalSurvival.toFixed(2));
-        if (Number.isFinite(Number(msg.score))) part.score = Number(msg.score);
-        if (Number.isFinite(Number(msg.copsWrecked))) part.copsWrecked = Number(msg.copsWrecked);
+        part.survivalTime = Number(clampNum(finalSurvival, 0, maxAllowedSurvival, 0).toFixed(2));
+        const cleanScore = finiteOr(msg.score, null);
+        if (cleanScore !== null) part.score = Math.round(clampNum(cleanScore, 0, 10000000, 0));
+        const cleanCops = finiteOr(msg.copsWrecked, null);
+        if (cleanCops !== null) part.copsWrecked = Math.round(clampNum(cleanCops, 0, 100000, 0));
         part.eliminatedReason = reason;
         part.killerName = killerName;
         part.killerId = killerId;
@@ -1102,6 +2207,10 @@ export function createSmashyServer() {
         if (room.match?.countdownTimer) clearTimeout(room.match.countdownTimer);
         room.match = null;
         room.state = 'lobby';
+        for (const member of room.clients.values()) {
+          member._airborneState = null;
+          member._lastPos = null;
+        }
         broadcastRoom(room, {
           type: 'return_to_lobby',
           code: room.code,

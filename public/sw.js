@@ -1,6 +1,6 @@
 // Smashy Kart Network-First PWA Service Worker
 // Enables instant native Home Screen install while ALWAYS preferring fresh network updates when online!
-const CACHE_NAME = 'smashy-kart-shell-v5';
+const CACHE_NAME = 'smashy-kart-shell-v6';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,16 @@ const PRECACHE_ASSETS = [
   './icon-512.png',
   './icon-maskable-512.png',
   './icon.svg',
+  './js/abilities.js',
+  './js/audio.js',
+  './js/config.js',
+  './js/main.js',
+  './js/models.js',
+  './js/multiplayer.js',
+  './js/photo_studio.js',
+  './js/physics_ai.js',
+  './js/renderer3d.js',
+  './js/world.js',
 ];
 
 self.addEventListener('install', (event) => {

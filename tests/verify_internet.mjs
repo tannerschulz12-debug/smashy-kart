@@ -1,5 +1,9 @@
 // Live 24/7 Internet Party Relay Test (MQTT-over-WSS across 2 simulated phones!)
 import assert from 'node:assert/strict';
+import { createDefaultSettings, applyHostSettingsToClient } from '../public/js/config.js';
+import { World } from '../public/js/world.js';
+import { AbilitySystem } from '../public/js/abilities.js';
+import { Simulation } from '../public/js/physics_ai.js';
 import { MultiplayerClient, generateQrMatrix, renderQrCodeSvg } from '../public/js/multiplayer.js';
 
 function createSampleWavDataUrl(numSamples = 4500, sampleRate = 11025) {
@@ -109,12 +113,79 @@ async function runInternetPartyTest() {
     await soundClearP;
     console.log('   Live ~12KB Host sound_sync + horn_event synced phone-to-phone over internet WSS!');
 
+    // Verify Host sanitization + EMQX MQTT broadcast + Guest application for all R2-R5 settings
+    const hostDirtyPatch = JSON.parse(JSON.stringify({
+      civilianOnlyAi: true,
+      destructibleBuildingsEnabled: true,
+      buildingDestructionLevel: 99,
+      vehicleTuning: {
+        racers: {
+          team: { hpMult: 99, speedMult: 1.3 },
+          perVehicle: { kart: { hpMult: 2.2 }, ufo: { hpMult: 2.5 } },
+        },
+        cops: {
+          team: { hpMult: 1.5, missileReloadSec: 0.5 },
+          perVehicle: { cop_heli: { missileSpeedMult: 1.5, missileHomingMult: 1.6 } },
+        },
+      },
+      abilityTuning: {
+        cop_missile: { speedMult: 1.3, unlimitedActive: true },
+        tactical_nuke: { radiusMult: 9.0, powerMult: 1.4, countdownMult: 0.5 },
+        super_horn: { radiusMult: 1.6, powerMult: 1.5 },
+        mega_giant: { scaleMult: 1.4, durationMult: 1.3 },
+      },
+    }));
+    Object.defineProperty(hostDirtyPatch, '__proto__', { value: { polluted: true }, enumerable: true, configurable: true });
+
+    const settingsUpdatedP = waitForEvent(
+      phone2,
+      'room_settings_updated',
+      (m) => m.settings?.civilianOnlyAi === true && m.settings?.destructibleBuildingsEnabled === true
+    );
+    phone1.updateRoomSettings(hostDirtyPatch);
+    const settingsEvt = await settingsUpdatedP;
+
+    assert.equal(settingsEvt.settings.civilianOnlyAi, true, 'MQTT must sync civilianOnlyAi');
+    assert.equal(settingsEvt.settings.destructibleBuildingsEnabled, true, 'MQTT must sync destructibleBuildingsEnabled');
+    assert.equal(settingsEvt.settings.buildingDestructionLevel, 3.0, 'MQTT host sanitizer must clamp buildingDestructionLevel to 3.0');
+    assert.equal(settingsEvt.settings.vehicleTuning.racers.team.hpMult, 3.0, 'MQTT host sanitizer must clamp racers.team.hpMult to 3.0');
+    assert.equal(settingsEvt.settings.vehicleTuning.racers.perVehicle.kart?.hpMult, 2.2);
+    assert.equal(Object.hasOwn(settingsEvt.settings.vehicleTuning.racers.perVehicle, 'ufo'), false, 'MQTT host sanitizer must reject unknown vehicle ufo');
+    assert.equal(settingsEvt.settings.vehicleTuning.cops.perVehicle.cop_heli?.missileSpeedMult, 1.5);
+    assert.equal(settingsEvt.settings.abilityTuning.tactical_nuke.radiusMult, 2.5, 'MQTT host sanitizer must clamp tactical_nuke.radiusMult to 2.5');
+    assert.equal(settingsEvt.settings.abilityTuning.cop_missile.unlimitedActive, true);
+    assert.equal(({}).polluted, undefined, 'MQTT sanitizer must strip __proto__');
+
+    // Apply host settings to guest gameplay modules (World + AbilitySystem + Simulation)
+    const guestCfg = applyHostSettingsToClient(createDefaultSettings(), settingsEvt.settings, { isHost: false });
+    guestCfg.playerRole = 'runner';
+    guestCfg.vehicleId = 'kart';
+    const guestWorld = new World(999111, guestCfg.biome, guestCfg);
+    const guestAb = new AbilitySystem(guestCfg);
+    const guestSim = new Simulation(guestWorld, guestAb, guestCfg);
+    guestSim.resetRun(999111, guestCfg);
+    assert.equal(guestSim.cops.length, 0, 'Guest Simulation must enforce host civilianOnlyAi: true');
+    assert.equal(guestSim.localPlayer.maxHp, Math.round(85 * 2.2), 'Guest Simulation must apply synced vehicleTuning.racers.perVehicle.kart.hpMult');
+    assert.equal(guestWorld.options.destructibleBuildingsEnabled, true);
+    assert.equal(guestWorld.options.buildingDestructionLevel, 3.0);
+    guestSim.localPlayer.items.heldItem = 'tactical_nuke';
+    guestSim.localPlayer.items.charges = 1;
+    guestAb.useHeldItem(guestSim.localPlayer, { world: guestWorld, remotePlayers: [{ id: 'r1', alive: true, x: 10, y: 0, z: 10, radius: 2 }] });
+    const guestNuke = guestAb.getProjectiles().find((p) => p.type === 'tactical_nuke');
+    assert.ok(guestNuke && Math.abs(guestNuke.blastRadius - 65 * 2.5) < 0.01, 'Guest AbilitySystem must apply clamped host abilityTuning');
+    console.log('   Host R2-R5 settings sanitized & applied in guest gameplay over live EMQX WSS!');
+
     const cd1P = waitForEvent(phone1, 'match_countdown');
     const cd2P = waitForEvent(phone2, 'match_countdown');
     phone1.startMatch(999111);
     const [cd1, cd2] = await Promise.all([cd1P, cd2P]);
     assert.equal(cd1.seed, 999111);
     assert.equal(cd2.seed, 999111);
+    assert.equal(cd2.settings?.civilianOnlyAi, true, 'MQTT match_countdown.settings must carry civilianOnlyAi');
+    assert.equal(cd2.settings?.destructibleBuildingsEnabled, true, 'MQTT match_countdown.settings must carry destructibleBuildingsEnabled');
+    assert.equal(cd2.settings?.buildingDestructionLevel, 3.0);
+    assert.equal(cd2.settings?.vehicleTuning?.racers?.perVehicle?.kart?.hpMult, 2.2);
+    assert.equal(cd2.settings?.abilityTuning?.tactical_nuke?.radiusMult, 2.5);
 
     // 1-hop peer state + bump relay (verify real username is preserved in player_state, NEVER "Friend"!)
     const stateRecvP = waitForEvent(phone2, 'player_state');
@@ -125,9 +196,16 @@ async function runInternetPartyTest() {
     assert.equal(interp[0]?.name, 'Tanner', 'Interpolated remote snapshot must preserve real username');
 
     const bumpP = waitForEvent(phone2, 'pvp_bump');
-    phone1.sendPvpBump({ fromId: phone1.playerId, fromName: 'Tanner', vx: 30, vy: 6, vz: -12 });
+    phone1.sendPvpBump({ fromId: phone1.playerId, targetId: phone2.playerId, fromName: 'Tanner', vx: 30, vy: 6, vz: -12 });
     const bump = await bumpP;
     assert.equal(bump.vx, 30);
+
+    // Relay building_damage event over live EMQX WSS
+    const bdP = waitForEvent(phone2, 'building_damage', (m) => m.buildingId === '0,0:b0');
+    phone1.sendBuildingDamage({ buildingId: '0,0:b0', chunkKey: '0,0', damage: 75, damageFrac: 0.65, destroyed: true, x: 12, y: 0, z: 12 });
+    const bdRecv = await bdP;
+    assert.equal(bdRecv.destroyed, true);
+    assert.equal(bdRecv.damageFrac, 0.65);
 
     // Eliminate FriendPhone -> verify Tanner crowned #1!
     const res1P = waitForEvent(phone1, 'match_results');

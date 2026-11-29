@@ -1,5 +1,89 @@
 // Smashy Road Arcade Physics, Locked Character Modes, Playable Police Team, 5-Star Police AI, Traffic & Multiplayer PvP
-import { WORLD_CONFIG, VEHICLES, COP_VEHICLES, WANTED_LEVELS, createDefaultSettings } from './config.js';
+import {
+  WORLD_CONFIG,
+  VEHICLES,
+  COP_VEHICLES,
+  WANTED_LEVELS,
+  createDefaultSettings,
+  resolveEffectiveVehicleTuning,
+  resolveEffectiveAbilityTuning,
+  clampPvpBumpPayload,
+} from './config.js';
+
+function finiteNumOr(val, fallback) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+    return fallback;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return fallback;
+  }
+  if (typeof val !== 'number' && typeof val !== 'string') {
+    return fallback;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function getEffectiveRadius(entity) {
+  if (!entity) return 2.1;
+  const scale = Number(entity.scale) > 0 ? Number(entity.scale) : (Number(entity.scaleMult) || 1.0);
+  if (Number.isFinite(entity.baseRadius) && entity.baseRadius > 0) {
+    return Math.max(0.4, entity.baseRadius * scale);
+  }
+  const baseScale =
+    Number(entity.baseScale) > 0
+      ? Number(entity.baseScale)
+      : Number(entity.scaleMult) > 0
+        ? Number(entity.scaleMult)
+        : 1.0;
+  return Math.max(0.4, (Number(entity.radius) || 2.1) * (scale / baseScale));
+}
+
+function computePlayerBaseStats(playerRole, copVeh, mode, veh, eff) {
+  const turnScale = 0.5 + 0.5 * (eff.driftMult ?? 1.0);
+  if (playerRole === 'cop') {
+    return {
+      baseSpeed: copVeh.speed * eff.speedMult,
+      accel: copVeh.accel * eff.accelMult,
+      handling: copVeh.handling * turnScale,
+      drift: Math.max(0.55, Math.min(0.96, copVeh.drift * eff.driftMult)),
+      mass: copVeh.mass * eff.massMult,
+      maxHp: Math.max(10, Math.round(copVeh.maxHp * eff.hpMult)),
+      baseRadius: copVeh.radius,
+    };
+  }
+  if (mode === 'runner') {
+    return {
+      baseSpeed: 42 * eff.speedMult,
+      accel: 78 * eff.accelMult,
+      handling: 5.4 * turnScale,
+      drift: Math.max(0.18, Math.min(0.65, 0.34 * eff.driftMult)),
+      mass: 0.65 * eff.massMult,
+      maxHp: Math.max(10, Math.round(92 * eff.hpMult)),
+      baseRadius: 1.25,
+    };
+  }
+  if (mode === 'photo_car') {
+    return {
+      baseSpeed: veh.speed * 1.03 * eff.speedMult,
+      accel: veh.accel * 1.08 * eff.accelMult,
+      handling: veh.handling * 1.05 * turnScale,
+      drift: Math.max(0.55, Math.min(0.96, veh.drift * eff.driftMult)),
+      mass: veh.mass * eff.massMult,
+      maxHp: Math.max(10, Math.round(veh.maxHp * eff.hpMult)),
+      baseRadius: veh.radius,
+    };
+  }
+  return {
+    baseSpeed: veh.speed * eff.speedMult,
+    accel: veh.accel * eff.accelMult,
+    handling: veh.handling * turnScale,
+    drift: Math.max(0.55, Math.min(0.96, veh.drift * eff.driftMult)),
+    mass: veh.mass * eff.massMult,
+    maxHp: Math.max(10, Math.round(veh.maxHp * eff.hpMult)),
+    baseRadius: veh.radius,
+  };
+}
 
 const COP_SPECS = {
   cruiser: { speed: 47, accel: 36, handling: 3.5, radius: 2.0, mass: 1.05, maxHp: 45 },
@@ -26,6 +110,433 @@ function wrapAngle(a) {
 
 function lerpAngle(a, b, t) {
   return a + wrapAngle(b - a) * t;
+}
+
+function resolveNonFlyingRemoteY(tracker, rawY, safeVy, safeGroundY, claimedFlying, sentAt = undefined, gravityMult = 1.0, rawX = undefined, rawZ = undefined, world = null) {
+  if (tracker.oscCount === undefined) tracker.oscCount = 0;
+  if (tracker.prevDir === undefined) tracker.prevDir = 0;
+  if (tracker.wasBallistic === undefined) tracker.wasBallistic = false;
+  if (tracker.apexStartAt === undefined) tracker.apexStartAt = null;
+  if (tracker.hoverClamped === undefined) tracker.hoverClamped = false;
+  if (tracker.groundedSince === undefined) tracker.groundedSince = null;
+  if (tracker.negVyMinY === undefined) tracker.negVyMinY = null;
+  if (tracker.posVyMaxY === undefined) tracker.posVyMaxY = null;
+  if (tracker.prevVy === undefined) tracker.prevVy = null;
+  if (tracker.vyFlipCount === undefined) tracker.vyFlipCount = 0;
+  if (tracker.prevGroundY === undefined) tracker.prevGroundY = null;
+  if (tracker.prevX === undefined) tracker.prevX = null;
+  if (tracker.prevZ === undefined) tracker.prevZ = null;
+  if (tracker.flatSkipCooldownUntil === undefined) tracker.flatSkipCooldownUntil = 0;
+
+  const safeX = rawX !== undefined && rawX !== null && Number.isFinite(Number(rawX)) ? Math.max(-5000, Math.min(5000, Number(rawX))) : null;
+  const safeZ = rawZ !== undefined && rawZ !== null && Number.isFinite(Number(rawZ)) ? Math.max(-5000, Math.min(5000, Number(rawZ))) : null;
+  const effGravMult = Math.max(0.4, Math.min(1.6, Number.isFinite(Number(gravityMult)) ? Number(gravityMult) : 1.0));
+  const maxApexMs = Math.round(450 / Math.max(0.5, effGravMult));
+  const maxAirborneMs = Math.round(2500 / Math.min(1.0, Math.max(0.4, effGravMult)));
+  const nowMs = Date.now();
+  const isNewSample = sentAt === undefined || sentAt !== tracker.lastSentAt;
+  const latchHoverClamp = () => {
+    tracker.hoverClamped = true;
+    tracker.groundedSince = null;
+    tracker.wasBallistic = false;
+    tracker.apexStartAt = null;
+    tracker.flatCount = 0;
+    tracker.oscCount = 0;
+    tracker.prevDir = 0;
+    tracker.vyFlipCount = 0;
+    tracker.negVyMinY = null;
+    tracker.posVyMaxY = null;
+    tracker.prevY = safeGroundY;
+    tracker.prevVy = safeVy;
+    tracker.prevGroundY = safeGroundY;
+    tracker.prevX = safeX;
+    tracker.prevZ = safeZ;
+    tracker.lastSentAt = sentAt;
+    return { y: safeGroundY, clamped: true };
+  };
+
+  if (claimedFlying) {
+    return latchHoverClamp();
+  }
+  const clampedY = Math.max(-20, Math.min(45, Number.isFinite(rawY) ? rawY : 0));
+  const onRampSurface = safeGroundY > 0.001 && (clampedY <= safeGroundY + 0.05 || (clampedY <= safeGroundY + 0.15 && safeVy >= -1.5));
+  const onGroundSurface = (clampedY <= safeGroundY + 0.4 && Math.abs(safeVy) < 1.5) || onRampSurface;
+
+  if (tracker.hoverClamped) {
+    if (onGroundSurface) {
+      if (tracker.groundedSince === null) {
+        tracker.groundedSince = nowMs;
+      }
+      if (nowMs - tracker.groundedSince >= 300) {
+        tracker.hoverClamped = false;
+        tracker.airborneSince = null;
+        tracker.wasBallistic = false;
+        tracker.apexStartAt = null;
+        tracker.flatCount = 0;
+        tracker.oscCount = 0;
+        tracker.prevDir = 0;
+        tracker.vyFlipCount = 0;
+        tracker.negVyMinY = null;
+        tracker.posVyMaxY = null;
+        if (isNewSample) {
+          tracker.prevY = clampedY;
+          tracker.prevVy = safeVy;
+          tracker.prevGroundY = safeGroundY;
+          tracker.prevX = safeX;
+          tracker.prevZ = safeZ;
+          tracker.lastSentAt = sentAt;
+        }
+        return { y: clampedY, clamped: false };
+      }
+      if (isNewSample) {
+        tracker.prevY = clampedY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = safeGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+        tracker.lastSentAt = sentAt;
+      }
+      return { y: clampedY, clamped: false };
+    }
+    tracker.groundedSince = null;
+    if (isNewSample) {
+      tracker.prevY = safeGroundY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = safeGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+      tracker.lastSentAt = sentAt;
+    }
+    return { y: safeGroundY, clamped: true };
+  }
+
+  if (onGroundSurface) {
+    if (tracker.airborneSince === null) {
+      tracker.groundedSince = nowMs;
+      tracker.flatCount = 0;
+      tracker.oscCount = 0;
+      tracker.prevDir = 0;
+      tracker.vyFlipCount = 0;
+      tracker.wasBallistic = false;
+      tracker.apexStartAt = null;
+      tracker.negVyMinY = null;
+      tracker.posVyMaxY = null;
+      if (isNewSample) {
+        tracker.prevY = clampedY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = safeGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+        tracker.lastSentAt = sentAt;
+      }
+      return { y: clampedY, clamped: false };
+    }
+    if (tracker.groundedSince === null) {
+      tracker.groundedSince = nowMs;
+    }
+    const teleportDropToGround =
+      isNewSample &&
+      !onRampSurface &&
+      tracker.prevY !== null &&
+      tracker.prevY > safeGroundY + 2.0 &&
+      tracker.prevVy !== null &&
+      tracker.prevVy > -1.5 &&
+      Math.abs(safeVy) < 1.5;
+    if (teleportDropToGround) {
+      return latchHoverClamp();
+    }
+    const genuineGroundTouch =
+      isNewSample &&
+      clampedY <= safeGroundY + 0.35 &&
+      tracker.flatCount === 0 &&
+      tracker.prevY !== null &&
+      tracker.prevY <= safeGroundY + 8.5 &&
+      !(tracker.prevY > safeGroundY + 2.0 && tracker.prevVy !== null && tracker.prevVy > -2.0) &&
+      ((Math.abs(safeVy) < 1.5 &&
+        (tracker.prevVy === null || tracker.prevVy <= 0 || tracker.prevY <= safeGroundY + 0.4)) ||
+        (onRampSurface &&
+          (tracker.prevVy === null ||
+            tracker.prevVy <= 0 ||
+            tracker.prevY <= (tracker.prevGroundY ?? safeGroundY) + 0.4)));
+    if (nowMs - tracker.groundedSince >= 300 || genuineGroundTouch) {
+      tracker.airborneSince = null;
+      tracker.wasBallistic = false;
+      tracker.apexStartAt = null;
+      tracker.flatCount = 0;
+      tracker.oscCount = 0;
+      tracker.prevDir = 0;
+      tracker.vyFlipCount = 0;
+    }
+    tracker.apexStartAt = null;
+    tracker.negVyMinY = null;
+    tracker.posVyMaxY = null;
+    if (isNewSample) {
+      tracker.prevY = clampedY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = safeGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+      tracker.lastSentAt = sentAt;
+    }
+    return { y: clampedY, clamped: false };
+  }
+
+  tracker.groundedSince = null;
+
+  if (tracker.airborneSince === null) {
+    tracker.airborneSince = nowMs;
+  }
+  const airborneMs = nowMs - tracker.airborneSince;
+
+  const isGroundRebound =
+    tracker.prevY !== null &&
+    tracker.prevVy !== null &&
+    clampedY <= safeGroundY + 0.05 &&
+    tracker.prevVy < 0 &&
+    safeVy > 0 &&
+    safeVy <= 8.0;
+
+  if (isNewSample) {
+    if (
+      (safeVy >= 3.0 && (tracker.prevY === null || clampedY >= tracker.prevY - 0.05)) ||
+      (tracker.prevVy !== null && tracker.prevVy >= 3.0 && tracker.prevY !== null && clampedY >= tracker.prevY - 0.05)
+    ) {
+      tracker.wasBallistic = true;
+    }
+    if (safeVy < -1.0) {
+      tracker.negVyMinY = tracker.negVyMinY === null ? clampedY : Math.min(tracker.negVyMinY, clampedY);
+    } else {
+      tracker.negVyMinY = null;
+    }
+    if (safeVy > 1.0) {
+      tracker.posVyMaxY = tracker.posVyMaxY === null ? clampedY : Math.max(tracker.posVyMaxY, clampedY);
+    } else {
+      tracker.posVyMaxY = null;
+    }
+
+    if (safeVy > 38) {
+      return latchHoverClamp();
+    }
+    if (!isGroundRebound && tracker.prevVy !== null && tracker.prevVy < -1.0 && safeVy > 1.0) {
+      if (safeVy - tracker.prevVy > 36 || tracker.vyFlipCount >= 1) {
+        return latchHoverClamp();
+      }
+      tracker.vyFlipCount += 1;
+    }
+    const effPrevVy = tracker.prevVy !== null && tracker.prevVy > 0 ? Math.min(35, tracker.prevVy) : 0;
+    const apexHeadroom =
+      effPrevVy > 0
+        ? (effPrevVy * effPrevVy) / (2 * 38 * effGravMult) + 0.2
+        : 0.15;
+    const antiGravity =
+      (safeVy < -1.0 &&
+        tracker.prevY !== null &&
+        (clampedY > tracker.prevY + apexHeadroom ||
+          (tracker.negVyMinY !== null && clampedY > tracker.negVyMinY + 0.15))) ||
+      (safeVy > 1.0 &&
+        clampedY > safeGroundY + 0.4 &&
+        tracker.prevY !== null &&
+        ((tracker.prevVy !== null && tracker.prevVy >= 0 && clampedY < tracker.prevY - 0.15) ||
+          (tracker.posVyMaxY !== null && clampedY < tracker.posVyMaxY - 0.15)));
+    if (antiGravity) {
+      return latchHoverClamp();
+    }
+
+    if (isGroundRebound) {
+      tracker.oscCount = 0;
+      tracker.prevDir = 0;
+    } else {
+      const dy = tracker.prevY !== null ? clampedY - tracker.prevY : 0;
+      const dir = dy > 0.05 ? 1 : dy < -0.05 ? -1 : 0;
+      if (dir !== 0) {
+        if (tracker.prevDir !== 0 && dir !== tracker.prevDir) {
+          tracker.oscCount += 1;
+        }
+        tracker.prevDir = dir;
+      }
+      if (tracker.oscCount >= 2) {
+        return latchHoverClamp();
+      }
+    }
+  }
+
+  const prevOnGroundSurface =
+    tracker.prevGroundY !== null &&
+    tracker.prevY !== null &&
+    tracker.prevY <= tracker.prevGroundY + 0.4;
+  const prevOnRampSurface =
+    prevOnGroundSurface && tracker.prevGroundY > 0.001;
+
+  if (
+    isNewSample &&
+    !tracker.wasBallistic &&
+    safeVy < 0 &&
+    prevOnGroundSurface &&
+    (tracker.prevGroundY > safeGroundY + 0.2 || clampedY <= safeGroundY + 2.0) &&
+    tracker.prevVy !== null &&
+    tracker.prevVy <= 0 &&
+    clampedY <= tracker.prevY &&
+    tracker.prevVy - safeVy >=
+      Math.max(
+        0.01,
+        38 * effGravMult * (Math.max(0, (tracker.prevY - clampedY) - Math.max(0, tracker.prevGroundY - safeGroundY)) / Math.max(0.2, Math.abs(safeVy))) * 0.4
+      )
+  ) {
+    tracker.wasBallistic = true;
+  }
+
+  if (isNewSample) {
+    const prevFlatGroundSurface =
+      prevOnGroundSurface &&
+      !prevOnRampSurface &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0;
+    const hasRampCrossDistance =
+      tracker.prevX !== null &&
+      tracker.prevZ !== null &&
+      safeX !== null &&
+      safeZ !== null &&
+      Math.hypot(safeX - tracker.prevX, safeZ - tracker.prevZ) >= 12.0;
+    const hasWorldGroundFn = Boolean(world && typeof world.getGroundHeight === 'function');
+    let hasWorldRamp = !hasWorldGroundFn;
+    if (!onRampSurface && hasRampCrossDistance && hasWorldGroundFn) {
+      for (let k = 1; k <= 7; k++) {
+        const t = k / 8;
+        const sx = tracker.prevX + (safeX - tracker.prevX) * t;
+        const sz = tracker.prevZ + (safeZ - tracker.prevZ) * t;
+        const gs = world.getGroundHeight(sx, sz);
+        if (gs && (gs.surface === 'ramp' || (gs.surface !== 'bridge' && gs.y > 0.001))) {
+          hasWorldRamp = true;
+          break;
+        }
+      }
+    }
+    const skipCooldownCleared = hasWorldGroundFn
+      ? hasWorldRamp
+      : nowMs >= (tracker.flatSkipCooldownUntil || 0);
+    const flatRampSkipAllowed =
+      prevFlatGroundSurface &&
+      (onRampSurface || (hasRampCrossDistance && hasWorldRamp && skipCooldownCleared)) &&
+      clampedY <= (tracker.prevGroundY ?? 0) + 5.75 &&
+      safeVy >= 12.0 &&
+      safeVy <= 34.35 &&
+      (clampedY <= 4.64 || safeVy <= 33.25);
+    const validPrevOnRamp =
+      prevOnRampSurface &&
+      !(tracker.prevVy !== null && tracker.prevVy <= 2.0 && safeVy > 8.0);
+    const prevGroundSurface = validPrevOnRamp || prevFlatGroundSurface;
+    const baseY = validPrevOnRamp
+      ? Math.max(tracker.prevY, Math.min(5.0, (tracker.prevGroundY ?? 0) + 3.8))
+      : tracker.prevY;
+    const maxExitVy = prevGroundSurface
+      ? Math.min(35, Math.max(1.5, safeVy) + 38 * effGravMult * 0.35)
+      : Math.min(35, tracker.prevVy ?? 0);
+    const upwardHeightTol = prevFlatGroundSurface && safeVy > 1.5 ? 0.1 : 0.5;
+    const rawUpwardEnergyViolation =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      (prevOnGroundSurface || prevGroundSurface || tracker.prevVy > 0) &&
+      clampedY > baseY + upwardHeightTol &&
+      (prevOnGroundSurface
+        ? true
+        : (Math.abs(safeVy) < 1.5 || tracker.prevY <= (tracker.prevGroundY ?? 0) + 0.4)) &&
+      maxExitVy * maxExitVy - Math.max(0, safeVy) * Math.max(0, safeVy) <
+        2 * 38 * effGravMult * (clampedY - baseY) * 0.90 - 1.5;
+    const upwardEnergyViolation = rawUpwardEnergyViolation && !flatRampSkipAllowed;
+    if (!upwardEnergyViolation && rawUpwardEnergyViolation && flatRampSkipAllowed && !onRampSurface && !hasWorldGroundFn) {
+      tracker.flatSkipCooldownUntil = nowMs + 1000;
+    }
+    const downwardApexDrop =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0 &&
+      clampedY < tracker.prevY - 1.0 &&
+      Math.abs(safeVy) < 1.5;
+    if (upwardEnergyViolation || downwardApexDrop) {
+      return latchHoverClamp();
+    }
+  }
+
+  let inBallisticApex = false;
+  if (Math.abs(safeVy) < 1.5) {
+    if (tracker.wasBallistic && clampedY <= safeGroundY + 45.0) {
+      if (tracker.apexStartAt === null) {
+        tracker.apexStartAt = nowMs;
+      }
+      if (nowMs - tracker.apexStartAt <= maxApexMs) {
+        inBallisticApex = true;
+      } else {
+        return latchHoverClamp();
+      }
+    } else {
+      return latchHoverClamp();
+    }
+  } else {
+    tracker.apexStartAt = null;
+  }
+
+  if (isNewSample) {
+    const absDy = tracker.prevY !== null ? Math.abs(clampedY - tracker.prevY) : Infinity;
+    const avgVy =
+      tracker.prevVy !== null
+        ? (Math.abs(tracker.prevVy) + Math.abs(safeVy)) * 0.5
+        : Math.abs(safeVy);
+    const impliedDt = absDy / Math.max(1.0, avgVy);
+    const minExpectedDv = Math.max(0.015, Math.min(25.0, 38 * effGravMult * impliedDt * 0.4));
+    const notDecelerating = tracker.prevVy !== null && tracker.prevVy - safeVy < minExpectedDv;
+    const sameSign =
+      tracker.prevVy !== null &&
+      ((tracker.prevVy > 1.5 && safeVy > 1.5) || (tracker.prevVy < -1.5 && safeVy < -1.5));
+    const upperDt = sameSign
+      ? (absDy + 0.01) / Math.max(1.0, Math.min(Math.abs(tracker.prevVy), Math.abs(safeVy)))
+      : Infinity;
+    const dv = tracker.prevVy !== null ? tracker.prevVy - safeVy : 0;
+    const prevWasAirborne =
+      tracker.prevY !== null &&
+      tracker.prevGroundY !== null &&
+      tracker.prevY > tracker.prevGroundY + 0.4;
+    const energyViolation =
+      sameSign &&
+      prevWasAirborne &&
+      absDy >= 0.5 &&
+      (safeVy > 1.5
+        ? tracker.prevVy * tracker.prevVy - safeVy * safeVy <
+          2 * 38 * effGravMult * absDy * 0.90 - 1.5
+        : safeVy * safeVy - tracker.prevVy * tracker.prevVy <
+          2 * 38 * effGravMult * absDy * 0.80 - 2.0);
+    const implausiblyTinyStep =
+      sameSign &&
+      (upperDt < 0.0025 ||
+        dv > Math.max(0.12, 38 * effGravMult * upperDt * 2.5) ||
+        energyViolation ||
+        (absDy < 0.008 && Math.abs(safeVy) >= 2.8 && Math.abs(tracker.prevVy) >= 2.8 && clampedY < 44.9));
+    const rampTransition =
+      prevOnRampSurface &&
+      tracker.prevVy !== null &&
+      safeVy > tracker.prevVy &&
+      clampedY > tracker.prevY;
+    const isFlat =
+      !isGroundRebound &&
+      !inBallisticApex &&
+      !rampTransition &&
+      tracker.prevY !== null &&
+      ((absDy < 0.004 && Math.abs(dv) < 0.5) || notDecelerating || implausiblyTinyStep);
+    tracker.flatCount = isFlat ? tracker.flatCount + 1 : 0;
+    tracker.lastSentAt = sentAt;
+  }
+
+  if ((clampedY > safeGroundY + 2.5 && airborneMs > maxAirborneMs) || tracker.flatCount >= 2) {
+    return latchHoverClamp();
+  }
+
+  if (isNewSample) {
+    tracker.prevY = clampedY;
+    tracker.prevVy = safeVy;
+    tracker.prevGroundY = safeGroundY;
+    tracker.prevX = safeX;
+    tracker.prevZ = safeZ;
+  }
+  return { y: clampedY, clamped: false };
 }
 
 function makeRng(seed) {
@@ -67,9 +578,13 @@ export class Simulation {
     this._nextTrafficId = 1;
     this.isPartyMode = Boolean(this.settings.isParty);
     this.runTime = 0;
-    const initAiCopsOn = this.settings.aiCopsEnabled !== false;
+    const initAiCopsOn = !this.settings.civilianOnlyAi && this.settings.aiCopsEnabled !== false;
     this.wantedStars = initAiCopsOn ? this.settings.startStars || 1 : 0;
-    this.wantedLabel = initAiCopsOn ? WANTED_LEVELS[0].label : 'AI Cops Off';
+    this.wantedLabel = initAiCopsOn
+      ? WANTED_LEVELS[0].label
+      : this.settings.civilianOnlyAi
+        ? 'Civilian Only'
+        : 'AI Cops Off';
     this.comboCount = 0;
     this.comboTimer = 0;
     this.events = [];
@@ -78,6 +593,28 @@ export class Simulation {
     this._trafficSpawnCooldown = 0.4;
     this._prevUseItem = false;
     this._prevHorn = false;
+    this._missileTapBufferTimer = 0;
+    this._syncWorldDestructionOptions();
+  }
+
+  _syncWorldDestructionOptions() {
+    if (!this.world) return;
+    const patch = {};
+    if (this.settings.destructibleBuildingsEnabled !== undefined) {
+      patch.destructibleBuildingsEnabled = Boolean(this.settings.destructibleBuildingsEnabled);
+    }
+    if (this.settings.buildingDestructionLevel !== undefined) {
+      const lvl = Number(this.settings.buildingDestructionLevel);
+      if (Number.isFinite(lvl) && lvl > 0) {
+        patch.buildingDestructionLevel = lvl;
+      }
+    }
+    if (Object.keys(patch).length === 0) return;
+    if (typeof this.world.updateOptions === "function") {
+      this.world.updateOptions(patch);
+    } else if (this.world.options) {
+      Object.assign(this.world.options, patch);
+    }
   }
 
   get player() {
@@ -92,24 +629,64 @@ export class Simulation {
     if (Array.isArray(settings.copAvatarPool)) {
       this.setCopAvatarPool(settings.copAvatarPool);
     }
-    if (this.settings.aiCopsEnabled === false) {
+    this._syncWorldDestructionOptions();
+    const aiCopsOff = this.settings.aiCopsEnabled === false || Boolean(this.settings.civilianOnlyAi);
+    if (aiCopsOff) {
       this.cops.length = 0;
       this.wantedStars = 0;
-      this.wantedLabel = 'AI Cops Off';
+      this.wantedLabel = this.settings.civilianOnlyAi ? 'Civilian Only' : 'AI Cops Off';
       if (this.localPlayer) {
         this.localPlayer.bustedProgress = 0;
         this.localPlayer.stars = 0;
       }
     }
-    if (
-      this.settings.instantCopMissileReload &&
-      this.localPlayer &&
-      this.localPlayer.playerRole === 'cop' &&
-      (this.localPlayer.copVehicleId === 'cop_heli' || this.localPlayer.copVehicleId === 'cop_tank')
-    ) {
-      this.localPlayer.copMissileCooldown = 0;
-      if (this.localPlayer.items) {
-        this.localPlayer.items.copMissileCooldown = 0;
+    if (this.settings.civilianOnlyAi && this.traffic.length > 0) {
+      for (let i = this.traffic.length - 1; i >= 0; i--) {
+        if (this.traffic[i]?.isOutlaw) {
+          this.traffic.splice(i, 1);
+        }
+      }
+    }
+    if (this.localPlayer) {
+      const lp = this.localPlayer;
+      const isCop = lp.playerRole === 'cop';
+      const copVeh =
+        COP_VEHICLES.find((v) => v.id === lp.copVehicleId) ||
+        COP_VEHICLES.find((v) => v.id === 'cop_heli') ||
+        COP_VEHICLES[0];
+      const veh = VEHICLES.find((v) => v.id === lp.vehicleId) || VEHICLES[0];
+      const eff = resolveEffectiveVehicleTuning(this.settings, lp.playerRole, isCop ? copVeh.id : veh.id);
+      const stats = computePlayerBaseStats(lp.playerRole, copVeh, lp.characterMode, veh, eff);
+      const prevBaseScale = lp.baseScale || lp.scaleMult || 1.0;
+      const buffRatio = prevBaseScale > 0 ? (lp.scale || prevBaseScale) / prevBaseScale : 1.0;
+      const prevMaxHp = lp.maxHp || stats.maxHp;
+
+      lp.baseSpeed = stats.baseSpeed;
+      lp.maxSpeed = stats.baseSpeed;
+      lp.accel = stats.accel;
+      lp.handling = stats.handling;
+      lp.drift = stats.drift;
+      lp.mass = stats.mass;
+      lp.baseRadius = stats.baseRadius;
+      lp.scaleMult = eff.scaleMult;
+      lp.baseScale = eff.scaleMult;
+      lp.scale = eff.scaleMult * buffRatio;
+      lp.radius = lp.baseRadius * lp.scale;
+      lp.maxHp = stats.maxHp;
+      if (lp.alive !== false && prevMaxHp > 0 && stats.maxHp !== prevMaxHp) {
+        const hpFrac = Math.max(0, Math.min(1, (lp.hp ?? prevMaxHp) / prevMaxHp));
+        lp.hp = Math.max(1, Math.round(stats.maxHp * hpFrac));
+      }
+      if (isCop && (lp.copVehicleId === 'cop_heli' || lp.copVehicleId === 'cop_tank')) {
+        const copMissileTune = resolveEffectiveAbilityTuning(this.settings, 'cop_missile', lp.copVehicleId);
+        const reloadSec = Math.max(0, finiteNumOr(copMissileTune.reloadSec ?? eff.missileReloadSec, 2.0));
+        if (reloadSec <= 0) {
+          lp.copMissileCooldown = 0;
+          if (lp.items) lp.items.copMissileCooldown = 0;
+        } else if ((lp.copMissileCooldown || 0) > reloadSec) {
+          lp.copMissileCooldown = reloadSec;
+          if (lp.items) lp.items.copMissileCooldown = reloadSec;
+        }
       }
     }
     this.abilitySystem?.updateSettings?.(this.settings);
@@ -161,11 +738,18 @@ export class Simulation {
     this._trafficSpawnCooldown = 0.25;
     this._prevUseItem = false;
     this._prevHorn = false;
+    this._missileTapBufferTimer = 0;
+    this._syncWorldDestructionOptions();
 
-    const aiCopsOn = this.settings.aiCopsEnabled !== false;
+    const civilianOnly = Boolean(this.settings.civilianOnlyAi);
+    const aiCopsOn = !civilianOnly && this.settings.aiCopsEnabled !== false;
     const startStars = aiCopsOn ? Math.max(1, Math.min(5, Math.round(this.settings.startStars || 1))) : 0;
     this.wantedStars = startStars;
-    this.wantedLabel = aiCopsOn ? (WANTED_LEVELS[startStars - 1] || WANTED_LEVELS[0]).label : 'AI Cops Off';
+    this.wantedLabel = aiCopsOn
+      ? (WANTED_LEVELS[startStars - 1] || WANTED_LEVELS[0]).label
+      : civilianOnly
+        ? 'Civilian Only'
+        : 'AI Cops Off';
 
     const localId = this.settings.playerId || 'local';
     let localSpawnIndex = Number(this.settings.spawnIndex) || 0;
@@ -207,7 +791,8 @@ export class Simulation {
 
     // Warm up world chunks around spawn & seed initial ambient traffic / street racers + optional AI patrol cops
     this.world?.update?.(0.016, this.localPlayer.x, this.localPlayer.z);
-    const soloCopMode = this.localPlayer.playerRole === 'cop' && this.remotePlayers.length === 0;
+    const soloCopMode =
+      !civilianOnly && this.localPlayer.playerRole === 'cop' && this.remotePlayers.length === 0;
     const baseTraffic = soloCopMode
       ? Math.max(7, Math.round(8 * Math.max(0.8, this.settings.trafficDensity ?? 1.0)))
       : Math.round(6 * (this.settings.trafficDensity ?? 1.0));
@@ -218,7 +803,7 @@ export class Simulation {
     const hasRunnerTarget =
       this.localPlayer.playerRole !== 'cop' ||
       this.remotePlayers.some((rp) => rp && rp.playerRole !== 'cop');
-    if (this.settings.aiCopsEnabled !== false && hasRunnerTarget) {
+    if (aiCopsOn && hasRunnerTarget) {
       const initialCops = Math.min(3, Math.max(1, Math.round(2 * (this.settings.copIntensity ?? 1.0))));
       for (let i = 0; i < initialCops; i++) {
         this._spawnCop(this.localPlayer);
@@ -240,56 +825,12 @@ export class Simulation {
         : 'car_driver';
     const veh = VEHICLES.find((v) => v.id === settings.vehicleId) || VEHICLES[0];
 
-    const speedMult = Number(settings.speedMult) || 1.0;
-    const driftMult = Number(settings.driftMult) || 1.0;
-    const accelMult = Number(settings.accelMult) || 1.0;
-    const massMult = Number(settings.massMult) || 1.0;
-    const scaleMult = Number(settings.scaleMult) || 1.0;
-
-    let baseSpeed;
-    let accel;
-    let handling;
-    let drift;
-    let mass;
-    let maxHp;
-    let radius;
-
-    if (playerRole === 'cop') {
-      baseSpeed = copVeh.speed * speedMult;
-      accel = copVeh.accel * accelMult;
-      handling = copVeh.handling;
-      drift = Math.max(0.55, Math.min(0.96, copVeh.drift * driftMult));
-      mass = copVeh.mass * massMult;
-      maxHp = Math.round(copVeh.maxHp * Math.max(0.85, massMult));
-      radius = copVeh.radius * scaleMult;
-    } else if (mode === 'runner') {
-      // "Just Myself" — ultra-nimble sprinting on foot!
-      baseSpeed = 42 * speedMult;
-      accel = 78 * accelMult;
-      handling = 5.4;
-      drift = Math.max(0.18, Math.min(0.65, 0.34 * driftMult));
-      mass = 0.65 * massMult;
-      maxHp = Math.round(92 * Math.max(0.8, massMult));
-      radius = 1.25 * scaleMult;
-    } else if (mode === 'photo_car') {
-      // "Look Like a Car" — punchy bouncy custom photo chassis
-      baseSpeed = veh.speed * 1.03 * speedMult;
-      accel = veh.accel * 1.08 * accelMult;
-      handling = veh.handling * 1.05;
-      drift = Math.max(0.55, Math.min(0.96, veh.drift * driftMult));
-      mass = veh.mass * massMult;
-      maxHp = Math.round(veh.maxHp * Math.max(0.75, massMult));
-      radius = veh.radius * scaleMult;
-    } else {
-      // 'car_driver' — classic vehicle + roof cutout driver
-      baseSpeed = veh.speed * speedMult;
-      accel = veh.accel * accelMult;
-      handling = veh.handling;
-      drift = Math.max(0.55, Math.min(0.96, veh.drift * driftMult));
-      mass = veh.mass * massMult;
-      maxHp = Math.round(veh.maxHp * Math.max(0.75, massMult));
-      radius = veh.radius * scaleMult;
-    }
+    const eff = resolveEffectiveVehicleTuning(settings, playerRole, playerRole === 'cop' ? copVeh.id : veh.id);
+    const stats = computePlayerBaseStats(playerRole, copVeh, mode, veh, eff);
+    const scaleMult = eff.scaleMult;
+    const baseRadius = stats.baseRadius;
+    const radius = baseRadius * scaleMult;
+    const { baseSpeed, accel, handling, drift, mass, maxHp } = stats;
 
     const sx = Number(spawn.x) || 0;
     const sz = Number(spawn.z) || 0;
@@ -364,6 +905,7 @@ export class Simulation {
       scaleMult,
       baseScale: scaleMult,
       scale: scaleMult,
+      baseRadius,
       radius,
       baseSpeed,
       maxSpeed: baseSpeed,
@@ -387,7 +929,10 @@ export class Simulation {
       copsWrecked: 0,
       playerKills: 0,
       propsSmashed: 0,
-      stars: Math.max(1, Math.min(5, Math.round(settings.startStars || 1))),
+      stars:
+        settings.civilianOnlyAi || settings.aiCopsEnabled === false || playerRole === 'cop'
+          ? 0
+          : Math.max(1, Math.min(5, Math.round(settings.startStars || 1))),
       items,
       heldItemId: null,
       starTimer: 0,
@@ -427,22 +972,78 @@ export class Simulation {
       const copSpec = COP_VEHICLES.find((c) => c.id === copVehId) || COP_VEHICLES[0];
       const veh = VEHICLES.find((v) => v.id === snap.vehicleId) || VEHICLES[0];
       const mode = role === 'cop' ? 'car_driver' : snap.characterMode || 'car_driver';
+      const lockStats = this.settings?.lobbyRules?.lockStats !== false;
+      const rEff = lockStats
+        ? resolveEffectiveVehicleTuning(this.settings, role, role === 'cop' ? copSpec.id : veh.id)
+        : { massMult: 1.0, hpMult: 1.0, scaleMult: 1.0 };
       const defaultRadius = role === 'cop' ? copSpec.radius : mode === 'runner' ? 1.25 : veh.radius;
-      const defaultMass = role === 'cop' ? copSpec.mass : mode === 'runner' ? 0.65 : veh.mass;
-      const defaultMaxHp = role === 'cop' ? copSpec.maxHp : veh.maxHp;
-      const isFlying = role === 'cop' && Boolean(snap.flying ?? copSpec.flying);
+      const defaultMass = (role === 'cop' ? copSpec.mass : mode === 'runner' ? 0.65 : veh.mass) * (rEff.massMult ?? 1.0);
+      const baseHpRaw = role === 'cop' ? copSpec.maxHp : mode === 'runner' ? 92 : veh.maxHp;
+      const defaultMaxHp = Math.max(10, Math.round(baseHpRaw * (rEff.hpMult ?? 1.0)));
+      const isFlying = role === 'cop' && Boolean(copSpec.flying);
       const snapX = Number(snap.x) || 0;
       const snapZ = Number(snap.z) || 0;
       const gSnap = this.world?.getGroundHeight ? this.world.getGroundHeight(snapX, snapZ) : { y: 0, surface: 'road' };
-      const snapGroundY = Number.isFinite(snap.groundY)
-        ? snap.groundY
-        : gSnap.surface === 'water'
-          ? WORLD_CONFIG.WATER_Y
-          : gSnap.y || 0;
-      const defaultY = isFlying ? Math.max(Math.max(0, snapGroundY) + 10.5, copSpec.hoverY || 11.5) : Number(snap.y) || 0;
+      const worldGroundY = this.world?.getGroundHeight
+        ? (gSnap.surface === 'water' ? WORLD_CONFIG.WATER_Y : gSnap.y || 0)
+        : Math.max(-5, Math.min(6.0, Number(snap.groundY) || 0));
+      const snapGroundY = isFlying
+        ? (Number.isFinite(snap.groundY) ? snap.groundY : worldGroundY)
+        : (this.world?.getGroundHeight
+          ? worldGroundY
+          : Math.max(-5, Math.min(6.0, Number.isFinite(snap.groundY) ? snap.groundY : worldGroundY)));
+      const rawSnapY = Number.isFinite(snap.y) ? snap.y : snapGroundY;
+      const rawSnapVy = Number.isFinite(snap.vy) ? snap.vy : 0;
+      const airborneTracker = rp?._airborneState || {
+        airborneSince: null,
+        prevY: null,
+        prevVy: null,
+        prevGroundY: null,
+        flatCount: 0,
+        oscCount: 0,
+        prevDir: 0,
+        vyFlipCount: 0,
+        wasBallistic: false,
+        apexStartAt: null,
+        hoverClamped: false,
+        groundedSince: null,
+        negVyMinY: null,
+        posVyMaxY: null,
+        lastSentAt: null,
+      };
+      const resolvedNonFly = isFlying
+        ? { y: rawSnapY, clamped: false }
+        : resolveNonFlyingRemoteY(
+            airborneTracker,
+            rawSnapY,
+            rawSnapVy,
+            snapGroundY,
+            Boolean(snap.flying),
+            snap.sentAt,
+            this.settings?.gravityMult ?? 1.0,
+            snapX,
+            snapZ,
+            this.world
+          );
+      const safeSnapY = resolvedNonFly.y;
+      const defaultY = isFlying ? Math.max(Math.max(0, snapGroundY) + 10.5, copSpec.hoverY || 11.5) : safeSnapY;
 
       if (!rp) {
+        const initSnapScale = Number(snap.scale) > 0 ? Number(snap.scale) : null;
+        const initMega = Boolean(snap.activeBuffs?.mega || snap.megaActive);
+        const initShrunk = Boolean(snap.activeBuffs?.shrunk || snap.shrunkActive);
+        const initBaseScale =
+          !initMega && !initShrunk && initSnapScale > 0
+            ? (lockStats ? (rEff.scaleMult ?? 1.0) : initSnapScale)
+            : (rEff.scaleMult ?? 1.0);
         const sugarOn = Boolean(snap.activeBuffs?.sugar || snap.sugarActive || (snap.sugarTimer || 0) > 0);
+        const initMegaTune = resolveEffectiveAbilityTuning(this.settings, 'mega_giant');
+        const initMegaFactor = 2.3 * (initMegaTune.scaleMult ?? 1.0);
+        const initScale = initMega
+          ? (initSnapScale && initSnapScale >= initBaseScale * initMegaFactor * 0.9 ? initSnapScale : initBaseScale * initMegaFactor)
+          : initShrunk && !sugarOn
+            ? (initSnapScale && initSnapScale <= initBaseScale * 0.7 ? initSnapScale : initBaseScale * 0.55)
+            : (initSnapScale || initBaseScale);
         const rpItems = this.abilitySystem ? this.abilitySystem.createPlayerItemState() : {};
         if (sugarOn) rpItems.sugarTimer = Math.max(Number(snap.sugarTimer) || 0, 0.25);
         if (snap.heldItemId || snap.heldItem) rpItems.heldItem = snap.heldItemId || snap.heldItem;
@@ -454,6 +1055,7 @@ export class Simulation {
           playerRole: role,
           copVehicleId: copSpec.id,
           flying: isFlying,
+          _airborneState: airborneTracker,
           groundY: snapGroundY,
           hasCopMissile: role === 'cop' && Boolean(copSpec.hasMissile),
           copMissileCooldown: Number(snap.copMissileCooldown) || 0,
@@ -466,10 +1068,10 @@ export class Simulation {
           accentColor: snap.accentColor || (role === 'cop' ? copSpec.accent : veh.accent),
           avatarId: snap.avatarId || id,
           x: snapX,
-          y: Number.isFinite(snap.y) && (snap.y !== 0 || !isFlying) ? snap.y : defaultY,
+          y: isFlying ? (Number.isFinite(snap.y) && snap.y !== 0 ? snap.y : defaultY) : safeSnapY,
           z: snapZ,
           targetX: snapX,
-          targetY: Number.isFinite(snap.y) && (snap.y !== 0 || !isFlying) ? snap.y : defaultY,
+          targetY: isFlying ? (Number.isFinite(snap.y) && snap.y !== 0 ? snap.y : defaultY) : safeSnapY,
           targetZ: snapZ,
           vx: Number(snap.vx) || 0,
           vy: Number(snap.vy) || 0,
@@ -484,10 +1086,13 @@ export class Simulation {
           drifting: Boolean(snap.drifting),
           driftSparkTier: Number(snap.driftSparkTier) || 0,
           heldItemId: snap.heldItemId || snap.heldItem || null,
-          radius: defaultRadius,
+          baseRadius: defaultRadius,
+          baseScale: rEff.scaleMult ?? 1.0,
+          scaleMult: rEff.scaleMult ?? 1.0,
+          _lastBaseScale: initBaseScale,
+          scale: initScale,
+          radius: defaultRadius * initScale,
           mass: defaultMass,
-          scaleMult: 1.0,
-          scale: Number(snap.scale) || 1.0,
           hp: Number.isFinite(snap.hp) ? snap.hp : defaultMaxHp,
           maxHp: Number.isFinite(snap.maxHp) ? snap.maxHp : defaultMaxHp,
           alive: snap.alive !== false,
@@ -515,10 +1120,13 @@ export class Simulation {
         rp.playerRole = role;
         rp.copVehicleId = copSpec.id;
         rp.flying = isFlying;
+        rp._airborneState = airborneTracker;
         rp.hasCopMissile = role === 'cop' && Boolean(copSpec.hasMissile);
-        rp.radius = defaultRadius;
+        rp.baseRadius = defaultRadius;
+        rp.baseScale = rEff.scaleMult ?? 1.0;
+        rp.scaleMult = rEff.scaleMult ?? 1.0;
         rp.mass = defaultMass;
-        if (Number.isFinite(snap.groundY)) rp.groundY = snap.groundY;
+        rp.groundY = snapGroundY;
         if (Number.isFinite(snap.copMissileCooldown)) rp.copMissileCooldown = snap.copMissileCooldown;
         if (Number.isFinite(snap.turretAngle)) rp.turretAngle = snap.turretAngle;
         if (snap.characterMode && role !== 'cop') rp.characterMode = snap.characterMode;
@@ -527,10 +1135,17 @@ export class Simulation {
         if (snap.accentColor) rp.accentColor = snap.accentColor;
         if (snap.avatarId) rp.avatarId = snap.avatarId;
         if (Number.isFinite(snap.x)) rp.targetX = snap.x;
-        if (Number.isFinite(snap.y)) {
-          rp.targetY = isFlying && snap.y <= 0.1 ? defaultY : snap.y;
-        } else if (isFlying) {
-          rp.targetY = defaultY;
+        if (isFlying) {
+          if (Number.isFinite(snap.y)) {
+            rp.targetY = snap.y <= 0.1 ? defaultY : snap.y;
+          } else {
+            rp.targetY = defaultY;
+          }
+        } else if (Number.isFinite(snap.y)) {
+          rp.targetY = safeSnapY;
+          if (resolvedNonFly.clamped) {
+            rp.y = safeSnapY;
+          }
         }
         if (Number.isFinite(snap.z)) rp.targetZ = snap.z;
         if (Number.isFinite(snap.vx)) rp.vx = snap.vx;
@@ -549,6 +1164,8 @@ export class Simulation {
         if (Number.isFinite(snap.survivalTime)) rp.survivalTime = snap.survivalTime;
         if (Number.isFinite(snap.stars)) rp.stars = snap.stars;
         if (Number.isFinite(snap.score)) rp.score = snap.score;
+        const wasMega = Boolean(rp.megaActive);
+        const wasShrunk = Boolean(rp.shrunkActive);
         if (snap.activeBuffs) {
           rp.activeBuffs = { ...rp.activeBuffs, ...snap.activeBuffs };
           rp.starActive = Boolean(snap.activeBuffs.star);
@@ -569,7 +1186,37 @@ export class Simulation {
         } else {
           rp.sugarTimer = rp.sugarActive ? Math.max(rp.sugarTimer || 0, 0.25) : 0;
         }
-        rp.scale = rp.megaActive ? 2.3 : rp.shrunkActive && !rp.sugarActive ? 0.55 : Number(snap.scale) || 1.0;
+        const megaTune = resolveEffectiveAbilityTuning(this.settings, 'mega_giant');
+        const megaFactor = 2.3 * (megaTune.scaleMult ?? 1.0);
+        const snapScale = Number(snap.scale) > 0 ? Number(snap.scale) : null;
+        if (!rp.megaActive && !rp.shrunkActive && snapScale > 0) {
+          rp._lastBaseScale = snapScale;
+        }
+        const rBaseScale = lockStats
+          ? (rEff.scaleMult ?? 1.0)
+          : (rp._lastBaseScale || rEff.scaleMult || 1.0);
+        if (rp.megaActive) {
+          const baseForMega =
+            !wasShrunk && snapScale && snapScale >= rBaseScale * 0.85 && snapScale <= rBaseScale * 1.15
+              ? snapScale
+              : rBaseScale;
+          rp.scale =
+            snapScale && snapScale >= rBaseScale * megaFactor * 0.9
+              ? snapScale
+              : baseForMega * megaFactor;
+        } else if (rp.shrunkActive && !rp.sugarActive) {
+          const baseForShrunk =
+            !wasMega && snapScale && snapScale >= rBaseScale * 0.85 && snapScale <= rBaseScale * 1.15
+              ? snapScale
+              : rBaseScale;
+          rp.scale =
+            snapScale && snapScale <= rBaseScale * 0.7
+              ? snapScale
+              : baseForShrunk * 0.55;
+        } else {
+          rp.scale = snapScale || rBaseScale;
+        }
+        rp.radius = rp.baseRadius * rp.scale;
         if (rp.items) {
           rp.items.starTimer = rp.starActive ? Math.max(rp.items.starTimer || 0, 0.25) : 0;
           rp.items.megaTimer = rp.megaActive ? Math.max(rp.items.megaTimer || 0, 0.25) : 0;
@@ -639,14 +1286,21 @@ export class Simulation {
       ? remotePlayers
       : Array.from(remotePlayers?.values?.() || []);
 
-    const lRadius = (localPlayer.radius || 2.1) * (localPlayer.scale || 1.0);
+    const lRadius = getEffectiveRadius(localPlayer);
     const localPower = Boolean(localPlayer.starActive || localPlayer.megaActive || localPlayer.sugarActive);
+    const localFlingPower = localPlayer.megaActive
+      ? (localPlayer.megaPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'mega_giant').powerMult ?? 1.0)
+      : localPlayer.starActive
+        ? (localPlayer.starPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'star_power').powerMult ?? 1.0)
+        : localPlayer.sugarActive
+          ? (localPlayer.sugarPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'sugar_rush').powerMult ?? 1.0)
+          : 1.0;
 
     for (let i = 0; i < list.length; i++) {
       const rp = list[i];
       if (!rp || rp.alive === false || rp.id === localPlayer.id) continue;
       if (Math.abs((localPlayer.y || 0) - (rp.y || 0)) > 4.2) continue;
-      const rRadius = (rp.radius || 2.1) * (rp.scale || 1.0);
+      const rRadius = getEffectiveRadius(rp);
       const minDist = lRadius + rRadius;
       const dx = localPlayer.x - rp.x;
       const dz = localPlayer.z - rp.z;
@@ -681,14 +1335,16 @@ export class Simulation {
       } else if (localPower && !remotePower) {
         // Local player with Star/Mega blasts rival sky-high!
         localPlayer.score += 120;
+        const flingH = 44 * localFlingPower;
+        const flingV = 17 * Math.max(0.65, Math.min(1.8, localFlingPower));
         impulses.push({
           targetId: rp.id,
           targetName: rp.name,
           fromId: localPlayer.id,
           fromName: localPlayer.name,
-          vx: -nx * 44,
-          vy: 17,
-          vz: -nz * 44,
+          vx: -nx * flingH,
+          vy: flingV,
+          vz: -nz * flingH,
           spinOut: 1.1,
           power: true,
         });
@@ -743,19 +1399,25 @@ export class Simulation {
   applyIncomingPvpBump(bump) {
     const lp = this.localPlayer;
     if (!lp || !lp.alive || !bump) return;
-    if (bump.targetId && bump.targetId !== lp.id) return;
+    const targetId = typeof bump.targetId === 'string' ? bump.targetId.trim() : '';
+    if (!targetId || targetId !== String(lp.id)) return;
+    if (bump.fromId && String(bump.fromId) === String(lp.id)) return;
+    const sender = bump.fromId ? this._remoteById?.get(bump.fromId) : null;
+    if (sender && sender.alive === false) return;
+    const cleanBump = clampPvpBumpPayload(bump);
+    if (!cleanBump) return;
     const protectedBuff = lp.starActive || lp.megaActive || lp.sugarActive;
-    if (protectedBuff && !bump.power) return;
+    if (protectedBuff && !cleanBump.power) return;
 
-    lp.vx += Number(bump.vx) || 0;
-    lp.vz += Number(bump.vz) || 0;
-    if (Number(bump.vy) > 0) {
-      lp.vy = Math.max(lp.vy || 0, Number(bump.vy));
+    lp.vx += cleanBump.vx;
+    lp.vz += cleanBump.vz;
+    if (cleanBump.vy > 0) {
+      lp.vy = Math.max(lp.vy || 0, cleanBump.vy);
     }
-    if (Number(bump.spinOut) > 0 && !protectedBuff) {
-      lp.spinOutTimer = Math.max(lp.spinOutTimer || 0, Number(bump.spinOut));
+    if (cleanBump.spinOut > 0 && !protectedBuff) {
+      lp.spinOutTimer = Math.max(lp.spinOutTimer || 0, cleanBump.spinOut);
     }
-    if (lp.characterMode === 'runner' && Math.hypot(Number(bump.vx) || 0, Number(bump.vz) || 0) > 22) {
+    if (lp.characterMode === 'runner' && Math.hypot(cleanBump.vx, cleanBump.vz) > 22) {
       lp.ragdollTimer = 0.6;
     }
     lp.lastBumpedBy = {
@@ -957,25 +1619,70 @@ export class Simulation {
     if (this.abilitySystem) {
       this.abilitySystem.updatePlayerItemState(lp, safeDt, context);
     }
+    if (Number.isFinite(lp.baseRadius) && lp.baseRadius > 0) {
+      lp.radius = lp.baseRadius * (lp.scale || lp.scaleMult || 1.0);
+    }
 
-    // 2. Handle discrete item activation & horn input (supports queued useItemCount taps + edge-triggered boolean)
+    // 2. Handle discrete item activation & horn input (NO 8-tap cap + short rapid-tap buffer)
+    if (this._missileTapBufferTimer > 0) {
+      this._missileTapBufferTimer = Math.max(0, this._missileTapBufferTimer - safeDt);
+    }
     const rawUseItemCount = Number(input?.useItemCount);
     const useItemCount = Number.isFinite(rawUseItemCount)
-      ? Math.max(0, Math.min(8, Math.floor(rawUseItemCount)))
+      ? Math.max(0, Math.floor(rawUseItemCount))
       : 0;
     const useItemNow = Boolean(input?.useItem);
+    const tryBufferCopTap = (res) => {
+      if (
+        !res?.used &&
+        lp.playerRole === 'cop' &&
+        Number.isFinite(res?.cooldownLeft) &&
+        res.cooldownLeft > 0
+      ) {
+        const copTune = resolveEffectiveAbilityTuning(this.settings, 'cop_missile', lp.copVehicleId);
+        const reloadSec = Math.max(0, finiteNumOr(copTune.reloadSec, 2.0));
+        const maxWin = Math.min(0.3, Math.max(0.22, reloadSec));
+        if (res.cooldownLeft <= maxWin) {
+          this._missileTapBufferTimer = Math.max(this._missileTapBufferTimer, Math.min(0.3, res.cooldownLeft + 0.08));
+        }
+      }
+    };
+
     if (useItemCount > 0) {
       if (lp.alive && this.abilitySystem) {
         for (let t = 0; t < useItemCount && lp.alive; t++) {
-          this.abilitySystem.useHeldItem(lp, context);
+          const res = this.abilitySystem.useHeldItem(lp, context);
+          if (res?.used) {
+            this._missileTapBufferTimer = 0;
+          } else {
+            tryBufferCopTap(res);
+          }
         }
       }
       this._prevUseItem = false;
     } else {
       if (lp.alive && useItemNow && !this._prevUseItem && this.abilitySystem) {
-        this.abilitySystem.useHeldItem(lp, context);
+        const res = this.abilitySystem.useHeldItem(lp, context);
+        if (res?.used) {
+          this._missileTapBufferTimer = 0;
+        } else {
+          tryBufferCopTap(res);
+        }
       }
       this._prevUseItem = useItemNow;
+    }
+
+    if (
+      this._missileTapBufferTimer > 0 &&
+      lp.alive &&
+      this.abilitySystem &&
+      lp.playerRole === 'cop' &&
+      (lp.copMissileCooldown || 0) <= 1e-6
+    ) {
+      const bufRes = this.abilitySystem.useHeldItem(lp, context);
+      if (bufRes?.used) {
+        this._missileTapBufferTimer = 0;
+      }
     }
 
     const hornNow = Boolean(input?.horn);
@@ -1038,7 +1745,7 @@ export class Simulation {
     const braking = Boolean(input?.brake || bothButtons);
     const autoGas = this.settings.autoAccelerate !== false;
     const gasHeld = autoGas ? !braking : Boolean(input?.gas);
-    const deadzone = Math.max(0, Math.min(0.3, Number(this.settings.steerDeadzone ?? 0.05)));
+    const deadzone = Math.max(0, Math.min(0.3, finiteNumOr(this.settings.steerDeadzone, 0.05)));
     let steerCmd = 0; // +1 = left (CCW: angle +=), -1 = right (CW: angle -=)
     if (typeof input?.steerAxis === 'number' && Math.abs(input.steerAxis) > deadzone) {
       const sign = input.steerAxis > 0 ? 1 : -1;
@@ -1058,18 +1765,35 @@ export class Simulation {
       ? this.world.getGroundHeight(lp.x, lp.z)
       : { y: 0, surface: 'road', speedFactor: 1.0, rampSlopeX: 0, rampSlopeZ: 0 };
 
-    // Calculate buffed top speed (3x Sugar Rush = 2.35x = +135%, exact 3x the +45% mushroom boost!)
+    // Calculate buffed top speed using resolved abilityTuning (preserving exact 1.0 baselines)
     const sugarOn = Boolean(lp.sugarActive || (lp.items?.sugarTimer || 0) > 0);
     lp.sugarActive = sugarOn;
+    const sugarTune = resolveEffectiveAbilityTuning(this.settings, 'sugar_rush');
+    const starTune = resolveEffectiveAbilityTuning(this.settings, 'star_power');
+    const megaTune = resolveEffectiveAbilityTuning(this.settings, 'mega_giant');
+    const zapTune = resolveEffectiveAbilityTuning(this.settings, 'lightning_zap');
+    const sugarMult = sugarTune.speedMult ?? 1.0;
+    const starMult = starTune.speedMult ?? 1.0;
+    const megaMult = megaTune.speedMult ?? 1.0;
+
     let topSpeed = lp.baseSpeed;
     if (sugarOn) {
-      topSpeed *= 2.35;
+      topSpeed *= lp.sugarSpeedFactor ?? 2.35 * sugarMult;
     } else if (lp.boostActive) {
       topSpeed *= 1.45;
     }
-    if (lp.starActive) topSpeed *= sugarOn ? 1.08 : 1.32;
-    if (lp.megaActive) topSpeed *= sugarOn ? 1.05 : 1.14;
-    if (lp.shrunkActive && !sugarOn) topSpeed *= 0.52;
+    if (lp.starActive) {
+      topSpeed *= sugarOn ? 1.0 + 0.08 * starMult : (lp.starSpeedFactor ?? 1.32 * starMult);
+    }
+    if (lp.megaActive) {
+      topSpeed *= sugarOn ? 1.0 + 0.05 * megaMult : (lp.megaSpeedFactor ?? 1.14 * megaMult);
+    }
+    if (lp.shrunkActive && !sugarOn) {
+      const zapDamp = Number.isFinite(lp.shrunkSpeedMult)
+        ? lp.shrunkSpeedMult
+        : Math.max(0.18, Math.min(0.85, 0.52 / Math.max(0.4, zapTune.powerMult ?? 1.0)));
+      topSpeed *= zapDamp;
+    }
 
     const ignoreOffroadSlow =
       sugarOn ||
@@ -1124,7 +1848,7 @@ export class Simulation {
 
       if (lp.flying) {
         if (!braking && (gasHeld || sugarOn || lp.boostActive || lp.starActive)) {
-          const accelBoost = sugarOn ? 3.2 : lp.boostActive ? 2.0 : lp.starActive ? 1.45 : 1.0;
+          const accelBoost = sugarOn ? 3.2 * sugarMult : lp.boostActive ? 2.0 : lp.starActive ? 1.45 * starMult : lp.megaActive ? 1.2 * megaMult : 1.0;
           const driveAccel = lp.accel * accelBoost;
           if (vFwd < lp.maxSpeed) {
             vFwd = Math.min(lp.maxSpeed, vFwd + driveAccel * dt);
@@ -1145,7 +1869,7 @@ export class Simulation {
       } else if (lp.grounded || !lp.airborne) {
         if (!braking && (gasHeld || sugarOn || lp.boostActive || lp.starActive)) {
           // Smashy Road auto-acceleration (or Manual Gas pedal when autoAccelerate === false)!
-          const accelBoost = sugarOn ? 3.6 : lp.boostActive ? 2.25 : lp.starActive ? 1.55 : 1.0;
+          const accelBoost = sugarOn ? 3.6 * sugarMult : lp.boostActive ? 2.25 : lp.starActive ? 1.55 * starMult : lp.megaActive ? 1.25 * megaMult : 1.0;
           const driveAccel = lp.accel * accelBoost;
           if (vFwd < lp.maxSpeed) {
             vFwd = Math.min(lp.maxSpeed, vFwd + driveAccel * dt);
@@ -1245,6 +1969,7 @@ export class Simulation {
       lp.airborne = true;
       lp.grounded = false;
       lp.airTime = 0;
+      // Physics lp.pitch uses + = nose UP, - = nose DOWN; 3D renderer & muzzle transform negate it.
       const targetHeliPitch = Math.max(-0.22, Math.min(0.14, -fwdSigned * 0.004));
       lp.pitch += (targetHeliPitch - lp.pitch) * Math.min(1, dt * 8.0);
     } else if (gAfter.surface === 'ramp' && lp.y <= gAfter.y + 0.35) {
@@ -1256,7 +1981,7 @@ export class Simulation {
       lp.grounded = true;
       lp.airborne = false;
       lp.pitch = Math.min(0.45, Math.max(0, lp.vy * 0.02));
-    } else if (gBefore.surface === 'ramp' && gAfter.surface !== 'ramp' && lp.vy > 2.0) {
+    } else if (gBefore.surface === 'ramp' && gAfter.surface !== 'ramp' && lp.vy > 2.0 && lp.y <= (gBefore.y || 0) + 0.6) {
       // Launching off ramp lip!
       if (lp.characterMode === 'runner') lp.vy += 4.5;
       lp.airborne = true;
@@ -1325,7 +2050,65 @@ export class Simulation {
       const preHitSpeed = Math.hypot(preHitVx, preHitVz);
       const hitRes = this.world.resolveBuildingCollision(lp);
       if (hitRes?.hit) {
-        if (lp.sugarActive) {
+        let buildingDestroyedOnHit = false;
+        const destructibleOn = Boolean(
+          this.settings.destructibleBuildingsEnabled || this.world?.options?.destructibleBuildingsEnabled
+        );
+        if (destructibleOn && hitRes.building && typeof this.world.damageBuilding === 'function') {
+          const imp = hitRes.impactSpeed || 0;
+          const isTank = lp.playerRole === 'cop' && lp.copVehicleId === 'cop_tank';
+          const isSuperRam = Boolean(lp.megaActive || lp.starActive || lp.sugarActive || isTank);
+          const isHeavyOrFast =
+            (lp.boostActive && imp > 14) || ((lp.mass || 1) >= 1.6 && imp > 14) || imp > 24;
+          if (isSuperRam || isHeavyOrFast) {
+            const baseDamage = lp.megaActive
+              ? Math.max(55, preHitSpeed * 1.8)
+              : lp.sugarActive
+                ? Math.max(42, preHitSpeed * 1.45)
+                : lp.starActive
+                  ? Math.max(38, preHitSpeed * 1.35)
+                  : isTank
+                    ? Math.max(40, Math.max(imp, preHitSpeed) * 1.4)
+                    : Math.max(18, imp * 0.9 * Math.max(0.8, lp.mass || 1));
+            const dmgRes = this.world.damageBuilding(hitRes.building, baseDamage, {
+              x: lp.x,
+              y: lp.y || 0,
+              z: lp.z,
+            });
+            if (dmgRes?.damaged) {
+              this._emit({
+                type: 'building_damage',
+                buildingId: dmgRes.buildingId || hitRes.building.id,
+                chunkKey: dmgRes.chunkKey || null,
+                damageFrac: dmgRes.damageFrac ?? 0,
+                destroyed: Boolean(dmgRes.destroyed),
+                x: lp.x,
+                y: (lp.y || 0) + 1.2,
+                z: lp.z,
+                color: hitRes.building.color || '#94a3b8',
+                ownerId: lp.id,
+              });
+            }
+            if (dmgRes?.destroyed) {
+              buildingDestroyedOnHit = true;
+              lp.score += 150;
+              this._emit({
+                type: 'smash',
+                x: lp.x,
+                y: (lp.y || 0) + 1.2,
+                z: lp.z,
+                color: hitRes.building.color || '#94a3b8',
+                intensity: 1.4,
+              });
+              lp.vx = preHitVx * 0.85;
+              lp.vz = preHitVz * 0.85;
+              lp.speed = Math.hypot(lp.vx, lp.vz);
+            }
+          }
+        }
+        if (buildingDestroyedOnHit) {
+          // Crumbled building cleared: plow right through without wall bounce or self-damage
+        } else if (lp.sugarActive) {
           // Sugar Wall-Ricochet: bounce cleanly along wall/tangent at 0.82 speed retention with ZERO HP damage!
           let wnx = 0;
           let wnz = 0;
@@ -1485,7 +2268,7 @@ export class Simulation {
               lp.name,
               lp,
               context,
-              { hurtOwner: true, maxPlayerDamage: 12, instantTankKill: true }
+              { hurtOwner: true, maxPlayerDamage: 12, instantTankKill: true, skipAiCops: lp.playerRole === 'cop' }
             );
           } else {
             this._emit({
@@ -1534,6 +2317,9 @@ export class Simulation {
     }
 
     // Sync activeBuffs & convenience mirrors after physics / pickups / mini-turbo
+    if (Number.isFinite(lp.baseRadius) && lp.baseRadius > 0) {
+      lp.radius = lp.baseRadius * (lp.scale || lp.scaleMult || 1.0);
+    }
     lp.heldItemId = lp.items?.heldItem || null;
     lp.sugarTimer = lp.items?.sugarTimer || 0;
     lp.sugarActive = lp.sugarTimer > 0;
@@ -1549,9 +2335,9 @@ export class Simulation {
   }
 
   _updateWantedStars() {
-    if (this.settings.aiCopsEnabled === false) {
+    if (this.settings.civilianOnlyAi || this.settings.aiCopsEnabled === false) {
       this.wantedStars = 0;
-      this.wantedLabel = 'AI Cops Off';
+      this.wantedLabel = this.settings.civilianOnlyAi ? 'Civilian Only' : 'AI Cops Off';
       if (this.localPlayer) {
         this.localPlayer.stars = 0;
       }
@@ -1619,6 +2405,9 @@ export class Simulation {
   }
 
   _spawnCop(focusPlayer) {
+    if (this.settings.civilianOnlyAi || this.settings.aiCopsEnabled === false) {
+      return null;
+    }
     const lvl = WANTED_LEVELS[this.wantedStars - 1] || WANTED_LEVELS[0];
     const heliCount = this.cops.filter((c) => c.type === 'heli' && !c.wrecked).length;
     const tankCount = this.cops.filter((c) => c.type === 'tank' && !c.wrecked).length;
@@ -1688,7 +2477,7 @@ export class Simulation {
   }
 
   _updateCops(dt, lp, context) {
-    if (this.settings.aiCopsEnabled === false) {
+    if (this.settings.civilianOnlyAi || this.settings.aiCopsEnabled === false) {
       if (this.cops.length > 0) this.cops.length = 0;
       if (lp) lp.bustedProgress = 0;
       return;
@@ -1760,7 +2549,7 @@ export class Simulation {
         const tx = target.x + (target.vx || 0) * 0.45 - cop.x;
         const tz = target.z + (target.vz || 0) * 0.45 - cop.z;
         const d = Math.hypot(tx, tz) || 1;
-        const desiredSpeed = Math.min(cop.baseSpeed * (cop.zapTimer > 0 ? 0.5 : 1.0), d * 2.2);
+        const desiredSpeed = Math.min(cop.baseSpeed * (cop.zapTimer > 0 ? (cop.speedMultZap ?? 0.5) : 1.0), d * 2.2);
         const desiredVx = (tx / d) * desiredSpeed;
         const desiredVz = (tz / d) * desiredSpeed;
         cop.vx += (desiredVx - cop.vx) * Math.min(1, dt * 3.5);
@@ -1833,7 +2622,7 @@ export class Simulation {
         const lx = Math.cos(cop.angle);
         const lz = -Math.sin(cop.angle);
 
-        const maxSpd = cop.baseSpeed * (cop.zapTimer > 0 ? 0.5 : 1.0);
+        const maxSpd = cop.baseSpeed * (cop.zapTimer > 0 ? (cop.speedMultZap ?? 0.5) : 1.0);
         let vFwd = cop.vx * fx + cop.vz * fz;
         let vLat = cop.vx * lx + cop.vz * lz;
         vFwd = Math.min(maxSpd, vFwd + cop.accel * dt);
@@ -1918,6 +2707,36 @@ export class Simulation {
 
       if (this.world?.resolveBuildingCollision) {
         const wall = this.world.resolveBuildingCollision(cop);
+        const destructibleOn = Boolean(
+          this.settings.destructibleBuildingsEnabled || this.world?.options?.destructibleBuildingsEnabled
+        );
+        if (
+          wall?.hit &&
+          wall.building &&
+          destructibleOn &&
+          typeof this.world.damageBuilding === 'function' &&
+          (cop.type === 'tank' || wall.impactSpeed > 28)
+        ) {
+          const dmgRes = this.world.damageBuilding(
+            wall.building,
+            cop.type === 'tank' ? 32 : Math.max(14, wall.impactSpeed * 0.65),
+            { x: cop.x, y: cop.y || 0, z: cop.z }
+          );
+          if (dmgRes?.damaged) {
+            this._emit({
+              type: 'building_damage',
+              buildingId: dmgRes.buildingId || wall.building.id,
+              chunkKey: dmgRes.chunkKey || null,
+              damageFrac: dmgRes.damageFrac ?? 0,
+              destroyed: Boolean(dmgRes.destroyed),
+              x: cop.x,
+              y: (cop.y || 0) + 1.0,
+              z: cop.z,
+              color: wall.building.color || '#94a3b8',
+              ownerId: cop.id,
+            });
+          }
+        }
         if (wall?.hit && wall.impactSpeed > 28 && cop.type !== 'tank') {
           cop.hp -= (wall.impactSpeed - 24) * 1.4;
           if (cop.hp <= 0 && this.abilitySystem) {
@@ -1932,8 +2751,8 @@ export class Simulation {
       }
 
       // Cop vs Local Player collision (AI police never attack/damage fellow Police team players!)
-      if (lp && lp.alive && lp.playerRole !== 'cop' && !lp.flying) {
-        const pRadius = (lp.radius || 2.1) * (lp.scale || 1.0);
+      if (lp && lp.alive && lp.playerRole !== 'cop' && !lp.flying && Math.abs((lp.y || 0) - (cop.y || 0)) <= 4.2) {
+        const pRadius = getEffectiveRadius(lp);
         const minDist = pRadius + cop.radius;
         const dx = lp.x - cop.x;
         const dz = lp.z - cop.z;
@@ -1943,7 +2762,14 @@ export class Simulation {
             const nx = dist > 0.001 ? dx / dist : 1;
             const nz = dist > 0.001 ? dz / dist : 0;
             const cause = lp.sugarActive && !lp.starActive && !lp.megaActive ? 'sugar_rush' : 'power_contact';
-            this.abilitySystem?._wreckCop?.(cop, -nx * 44, 25, -nz * 44, lp, cause, context);
+            const powerMult = lp.megaActive
+              ? (lp.megaPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'mega_giant').powerMult ?? 1.0)
+              : lp.starActive
+                ? (lp.starPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'star_power').powerMult ?? 1.0)
+                : (lp.sugarPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'sugar_rush').powerMult ?? 1.0);
+            const flingH = 44 * powerMult;
+            const flingV = 25 * Math.max(0.65, Math.min(1.8, powerMult));
+            this.abilitySystem?._wreckCop?.(cop, -nx * flingH, flingV, -nz * flingH, lp, cause, context);
             continue;
           }
 
@@ -2033,7 +2859,9 @@ export class Simulation {
 
   _spawnTrafficCar(focusPlayer) {
     const soloCopOutlaw =
-      this.localPlayer?.playerRole === 'cop' && this.remotePlayers.length === 0;
+      !this.settings.civilianOnlyAi &&
+      this.localPlayer?.playerRole === 'cop' &&
+      this.remotePlayers.length === 0;
     const spec = TRAFFIC_TYPES[Math.floor(this._rng() * TRAFFIC_TYPES.length)];
     const spawn = this._findSpawnAround(focusPlayer, soloCopOutlaw ? 38 : 52, soloCopOutlaw ? 88 : 102, soloCopOutlaw);
     const g = this.world?.getGroundHeight ? this.world.getGroundHeight(spawn.x, spawn.z) : { y: 0, surface: 'road' };
@@ -2077,9 +2905,12 @@ export class Simulation {
   }
 
   _updateTraffic(dt, lp) {
-    const density = Math.max(0, Number(this.settings.trafficDensity) ?? 1.0);
+    const density = Math.max(0, finiteNumOr(this.settings.trafficDensity, 1.0));
+    const civilianOnly = Boolean(this.settings.civilianOnlyAi);
     const soloCopOutlaw =
-      this.localPlayer?.playerRole === 'cop' && this.remotePlayers.length === 0;
+      !civilianOnly &&
+      this.localPlayer?.playerRole === 'cop' &&
+      this.remotePlayers.length === 0;
     const maxTraffic = soloCopOutlaw ? Math.max(8, Math.round(10 * Math.max(0.8, density))) : Math.round(12 * density);
     this._trafficSpawnCooldown -= dt;
     if (this.traffic.length < maxTraffic && this._trafficSpawnCooldown <= 0 && lp) {
@@ -2090,6 +2921,10 @@ export class Simulation {
     const gravity = 38 * (this.settings.gravityMult ?? 1.0);
     for (let i = this.traffic.length - 1; i >= 0; i--) {
       const car = this.traffic[i];
+      if (civilianOnly && car.isOutlaw) {
+        this.traffic.splice(i, 1);
+        continue;
+      }
       if (car.wrecked) {
         car.wreckTimer = (car.wreckTimer ?? 1.1) - dt;
         car.vy -= gravity * dt;
@@ -2151,8 +2986,8 @@ export class Simulation {
       }
 
       // Civilian traffic / Outlaw street racer vs Local Player collision (skipped when flying overhead!)
-      if (lp && lp.alive && !lp.flying && Math.abs((lp.y || 0) - (car.y || 0)) <= 3.8 && !lp.starActive && !lp.megaActive) {
-        const minD = (lp.radius || 2.1) * (lp.scale || 1.0) + car.radius;
+      if (lp && lp.alive && !lp.flying && !(car._flungCooldown > 0) && Math.abs((lp.y || 0) - (car.y || 0)) <= 3.8 && !lp.starActive && !lp.megaActive) {
+        const minD = getEffectiveRadius(lp) + car.radius;
         const dx = lp.x - car.x;
         const dz = lp.z - car.z;
         const dist = Math.hypot(dx, dz);
@@ -2162,13 +2997,16 @@ export class Simulation {
           const isTank = lp.playerRole === 'cop' && lp.copVehicleId === 'cop_tank';
           if (lp.sugarActive || isTank) {
             // Sugar Cop-Bowling & Heavy Police Tank flatten/fling street cars without slowing down!
-            car.vx = -nx * 44;
-            car.vz = -nz * 44;
-            car.vy = 18;
+            const sugarPower = lp.sugarActive
+              ? (lp.sugarPowerMult ?? resolveEffectiveAbilityTuning(this.settings, 'sugar_rush').powerMult ?? 1.0)
+              : 1.0;
+            car.vx = -nx * 44 * sugarPower;
+            car.vz = -nz * 44 * sugarPower;
+            car.vy = 18 * Math.max(0.65, Math.min(1.8, sugarPower));
             car.spinTimer = 1.6;
             car.panic = true;
             car._flungCooldown = 0.8;
-            if (lp.playerRole === 'cop' && !car._copTakedownAwarded) {
+            if (lp.playerRole === 'cop' && (!this.settings.civilianOnlyAi || car.isOutlaw) && !car._copTakedownAwarded) {
               car._copTakedownAwarded = true;
               if (car.isOutlaw) car.wrecked = true;
               lp.score += 150;
@@ -2206,7 +3044,7 @@ export class Simulation {
           car.spinTimer = 1.1;
           car.vx -= nx * (lp.boostActive || lp.playerRole === 'cop' ? 34 : 20);
           car.vz -= nz * (lp.boostActive || lp.playerRole === 'cop' ? 34 : 20);
-          if (lp.playerRole === 'cop' && (car.isOutlaw || lp.boostActive || lp.speed > 20) && !car._copTakedownAwarded) {
+          if (lp.playerRole === 'cop' && (!this.settings.civilianOnlyAi ? (car.isOutlaw || lp.boostActive || lp.speed > 20) : car.isOutlaw) && !car._copTakedownAwarded) {
             car._copTakedownAwarded = true;
             car.vy = 13;
             if (car.isOutlaw) car.wrecked = true;
@@ -2261,7 +3099,7 @@ export class Simulation {
       return;
     }
 
-    if (this.settings.aiCopsEnabled === false || lp.playerRole === 'cop' || lp.flying) {
+    if (this.settings.civilianOnlyAi || this.settings.aiCopsEnabled === false || lp.playerRole === 'cop' || lp.flying) {
       lp.bustedProgress = 0;
       return;
     }

@@ -1,7 +1,36 @@
 // ISO/IEC 18004 Standards-Compliant QR Code SVG Generator + Real-Time WebSocket Party Client
-import { ABILITIES, COP_VEHICLES, cloneItemWeights, createDefaultItemWeights } from './config.js';
+import {
+  VALID_COP_VEHICLE_IDS,
+  VALID_RACER_VEHICLE_IDS,
+  ROOM_ABILITY_IDS,
+  ABILITY_TUNING_IDS,
+  createDefaultRoomSettings,
+  sanitizeRoomSettingsPayload,
+  clampAbilityEventFields,
+  clampPvpBumpPayload,
+  isAbilityEnabledForEvent,
+} from './config.js';
 
-const VALID_CLOUD_COP_IDS = new Set(COP_VEHICLES.map((c) => c.id));
+const VALID_CLOUD_COP_IDS = new Set(VALID_COP_VEHICLE_IDS);
+const VALID_CLOUD_RACER_IDS = new Set(VALID_RACER_VEHICLE_IDS);
+const SPATIAL_ORIGIN_BOUNDED_ABILITIES = new Set([
+  'cop_missile',
+  'homing_rocket',
+  'rpg_rocket',
+  'bomb_toss',
+  'banana_bunch',
+  'lightning_zap',
+  'super_horn',
+]);
+
+function getSpawnGridPos(spawnIndex = 0) {
+  const idx = ((Math.floor(Number(spawnIndex) || 0) % 16) + 16) % 16;
+  const laneOffsets = [-9.9, -3.3, 3.3, 9.9];
+  return {
+    x: laneOffsets[idx % 4],
+    z: -4.0 - Math.floor(idx / 4) * 7.8,
+  };
+}
 
 // ============================================================================
 // 1. Genuine ISO/IEC 18004 QR Code Generator (Byte Mode 0100, Level L, V1..V6)
@@ -482,8 +511,339 @@ function concatUint8(...arrays) {
   return out;
 }
 
-function sanitizeCloudProfile(raw = {}, fallbackName = 'Player') {
+const POISON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const TOP_SETTINGS_BOOL_KEYS = new Set([
+  'aiCopsEnabled',
+  'civilianOnlyAi',
+  'destructibleBuildingsEnabled',
+  'nukeKillDoubleOdds',
+  'instantCopMissileReload',
+]);
+const TOP_SETTINGS_COPY_KEYS = new Set([
+  'biome',
+  'buildingDestructionLevel',
+  'copIntensity',
+  'startStars',
+  'trafficDensity',
+  'itemBoxDensity',
+  'sugarBoxRate',
+  'gravityMult',
+  'worldSeed',
+]);
+const LOBBY_RULES_BOOL_KEYS = new Set([
+  'lockStats',
+  'allowCarChoice',
+  'allowModeChoice',
+  'allowCustomPhotos',
+  'allowPlayerCops',
+  'shareHostSounds',
+]);
+const ACTIVE_BUFF_KEYS = ['star', 'mega', 'boost', 'sugar', 'shrunk', 'shockwave'];
+const CLOUD_PEER_ALLOWED_TYPES = new Set([
+  'player_state',
+  'ability_event',
+  'pvp_bump',
+  'building_damage',
+  'horn_event',
+]);
+
+function isPlainObject(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function finiteOr(val, fallback = 0) {
+  if (val === null || val === undefined || typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+    return fallback;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function clampNum(val, min, max, fallback) {
+  if (val === null || val === undefined || typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+    return fallback;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function parseStrictBool(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return undefined;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  }
+  return undefined;
+}
+
+function stripPoisonShallow(raw, maxKeys = 48) {
+  if (!isPlainObject(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const key of Object.keys(raw)) {
+    if (POISON_KEYS.has(key)) continue;
+    if (count >= maxKeys) break;
+    out[key] = raw[key];
+    count++;
+  }
+  return out;
+}
+
+function normalizeVehicleBucketPatch(rawBucket) {
+  if (!isPlainObject(rawBucket)) return undefined;
+  const out = {};
+  if (Object.hasOwn(rawBucket, 'team') && isPlainObject(rawBucket.team)) {
+    out.team = stripPoisonShallow(rawBucket.team, 16);
+  }
+  if (Object.hasOwn(rawBucket, 'perVehicle')) {
+    if (rawBucket.perVehicle === null) {
+      out.perVehicle = null;
+    } else if (isPlainObject(rawBucket.perVehicle)) {
+      const perOut = {};
+      for (const vid of Object.keys(rawBucket.perVehicle)) {
+        if (POISON_KEYS.has(vid)) continue;
+        const entry = rawBucket.perVehicle[vid];
+        if (isPlainObject(entry)) {
+          perOut[vid] = stripPoisonShallow(entry, 16);
+        }
+      }
+      out.perVehicle = perOut;
+    }
+  }
+  return out;
+}
+
+function normalizeRoomSettingsPatch(raw) {
+  if (!isPlainObject(raw)) return {};
+  const out = {};
+
+  for (const key of Object.keys(raw)) {
+    if (POISON_KEYS.has(key)) continue;
+    if (TOP_SETTINGS_BOOL_KEYS.has(key)) {
+      const b = parseStrictBool(raw[key]);
+      if (b !== undefined) out[key] = b;
+    } else if (TOP_SETTINGS_COPY_KEYS.has(key)) {
+      out[key] = raw[key];
+    }
+  }
+
+  if (Object.hasOwn(raw, 'enabledItems') && isPlainObject(raw.enabledItems)) {
+    const cleanItems = {};
+    for (const id of ROOM_ABILITY_IDS) {
+      if (!Object.hasOwn(raw.enabledItems, id)) continue;
+      const b = parseStrictBool(raw.enabledItems[id]);
+      if (b !== undefined) cleanItems[id] = b;
+    }
+    out.enabledItems = cleanItems;
+  }
+
+  if (Object.hasOwn(raw, 'itemWeights') && isPlainObject(raw.itemWeights)) {
+    const cleanWeights = {};
+    for (const id of ROOM_ABILITY_IDS) {
+      if (Object.hasOwn(raw.itemWeights, id)) {
+        cleanWeights[id] = raw.itemWeights[id];
+      }
+    }
+    out.itemWeights = cleanWeights;
+  }
+
+  if (Object.hasOwn(raw, 'lobbyRules') && isPlainObject(raw.lobbyRules)) {
+    const cleanRules = {};
+    for (const rk of Object.keys(raw.lobbyRules)) {
+      if (POISON_KEYS.has(rk)) continue;
+      if (LOBBY_RULES_BOOL_KEYS.has(rk)) {
+        const b = parseStrictBool(raw.lobbyRules[rk]);
+        if (b !== undefined) cleanRules[rk] = b;
+      } else {
+        cleanRules[rk] = raw.lobbyRules[rk];
+      }
+    }
+    out.lobbyRules = cleanRules;
+  }
+
+  if (Object.hasOwn(raw, 'vehicleTuning') && isPlainObject(raw.vehicleTuning)) {
+    const vtOut = {};
+    if (Object.hasOwn(raw.vehicleTuning, 'racers')) {
+      const racers = normalizeVehicleBucketPatch(raw.vehicleTuning.racers);
+      if (racers !== undefined) vtOut.racers = racers;
+    }
+    if (Object.hasOwn(raw.vehicleTuning, 'cops')) {
+      const cops = normalizeVehicleBucketPatch(raw.vehicleTuning.cops);
+      if (cops !== undefined) vtOut.cops = cops;
+    }
+    out.vehicleTuning = vtOut;
+  }
+
+  if (Object.hasOwn(raw, 'abilityTuning') && isPlainObject(raw.abilityTuning)) {
+    const atOut = {};
+    for (const abId of ABILITY_TUNING_IDS) {
+      if (!Object.hasOwn(raw.abilityTuning, abId)) continue;
+      const entry = raw.abilityTuning[abId];
+      if (entry === null) {
+        atOut[abId] = null;
+      } else if (isPlainObject(entry)) {
+        const cleanAb = {};
+        for (const fk of Object.keys(entry)) {
+          if (POISON_KEYS.has(fk)) continue;
+          if (abId === 'cop_missile' && fk === 'unlimitedActive') {
+            const b = parseStrictBool(entry[fk]);
+            if (b !== undefined) cleanAb.unlimitedActive = b;
+          } else {
+            cleanAb[fk] = entry[fk];
+          }
+        }
+        atOut[abId] = cleanAb;
+      }
+    }
+    out.abilityTuning = atOut;
+  }
+
+  return out;
+}
+
+function sanitizeCloudRoomSettings(current = {}, patch = {}) {
+  return sanitizeRoomSettingsPayload(
+    normalizeRoomSettingsPatch(current),
+    normalizeRoomSettingsPatch(patch)
+  );
+}
+
+function sanitizeActiveBuffs(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  for (const key of ACTIVE_BUFF_KEYS) {
+    out[key] = parseStrictBool(raw[key]) === true;
+  }
+  return out;
+}
+
+function sanitizeEventValue(val, depth = 0) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') return val.slice(0, 256);
+  if (depth >= 2) return null;
+  if (Array.isArray(val)) {
+    const arr = [];
+    for (let i = 0; i < val.length && i < 32; i++) {
+      arr.push(sanitizeEventValue(val[i], depth + 1));
+    }
+    return arr;
+  }
+  if (isPlainObject(val)) {
+    const obj = {};
+    let count = 0;
+    for (const k of Object.keys(val)) {
+      if (POISON_KEYS.has(k)) continue;
+      if (count >= 32) break;
+      const sanitized = sanitizeEventValue(val[k], depth + 1);
+      if (sanitized !== undefined) {
+        obj[k] = sanitized;
+        count++;
+      }
+    }
+    return obj;
+  }
+  return undefined;
+}
+
+function sanitizeAbilityEventPayload(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const k of Object.keys(raw)) {
+    if (POISON_KEYS.has(k)) continue;
+    if (count >= 48) break;
+    const sanitized = sanitizeEventValue(raw[k], 0);
+    if (sanitized !== undefined) {
+      out[k] = sanitized;
+      count++;
+    }
+  }
+  const clamped = clampAbilityEventFields(out);
+  if (!clamped) return null;
+  try {
+    if (textEncoder.encode(JSON.stringify(clamped)).length > 16384) return null;
+  } catch {
+    return null;
+  }
+  return clamped;
+}
+
+function sanitizeBuildingDamageEntry(raw) {
+  if (!isPlainObject(raw)) return null;
+  const buildingId = typeof raw.buildingId === 'string' ? raw.buildingId.trim().slice(0, 64) : '';
+  if (!buildingId) return null;
   const out = {
+    buildingId,
+    destroyed: parseStrictBool(raw.destroyed) === true,
+  };
+  if (typeof raw.chunkKey === 'string' && raw.chunkKey.trim()) {
+    out.chunkKey = raw.chunkKey.trim().slice(0, 32);
+  }
+  if (typeof raw.cause === 'string' && raw.cause.trim()) {
+    out.cause = raw.cause.trim().slice(0, 32);
+  }
+  const dmg = finiteOr(raw.damage, null);
+  if (dmg !== null) {
+    out.damage = Math.max(0, Math.min(2500, dmg));
+  }
+  const dmgFrac = finiteOr(raw.damageFrac, null);
+  if (dmgFrac !== null) {
+    out.damageFrac = Math.max(0, Math.min(1, dmgFrac));
+  }
+  const hp = finiteOr(raw.hp, null);
+  if (hp !== null) {
+    out.hp = Math.max(0, Math.min(5000, hp));
+  }
+  const maxHp = finiteOr(raw.maxHp, null);
+  if (maxHp !== null) {
+    out.maxHp = Math.max(1, Math.min(5000, maxHp));
+  }
+  for (const coord of ['x', 'y', 'z', 'impactX', 'impactY', 'impactZ']) {
+    const cv = finiteOr(raw[coord], null);
+    if (cv !== null) {
+      out[coord] = cv;
+    }
+  }
+  return out;
+}
+
+function sanitizeBuildingDamagePayload(raw) {
+  if (!isPlainObject(raw)) return null;
+  const src = isPlainObject(raw.event) ? raw.event : raw;
+  const rawEvents = Array.isArray(src.events)
+    ? src.events
+    : Array.isArray(src.items)
+      ? src.items
+      : null;
+  if (rawEvents) {
+    const cleanEvents = [];
+    for (let i = 0; i < rawEvents.length && cleanEvents.length < 64; i++) {
+      const entry = sanitizeBuildingDamageEntry(rawEvents[i]);
+      if (entry) cleanEvents.push(entry);
+    }
+    const single = sanitizeBuildingDamageEntry(src);
+    if (cleanEvents.length === 0 && !single) return null;
+    const out = single ? { ...single } : {};
+    if (cleanEvents.length > 0) out.events = cleanEvents;
+    return out;
+  }
+  return sanitizeBuildingDamageEntry(src);
+}
+
+function sanitizeCloudProfile(rawInput = {}, fallbackName = 'Player') {
+  const raw = isPlainObject(rawInput) ? rawInput : {};
+  const readyParsed = raw.ready !== undefined ? parseStrictBool(raw.ready) : undefined;
+  return {
     name: String(raw.name || fallbackName).trim().slice(0, 16) || fallbackName,
     playerRole: raw.playerRole === 'cop' ? 'cop' : 'runner',
     copVehicleId:
@@ -494,7 +854,10 @@ function sanitizeCloudProfile(raw = {}, fallbackName = 'Player') {
       raw.characterMode === 'photo_car' || raw.characterMode === 'runner'
         ? raw.characterMode
         : 'car_driver',
-    vehicleId: typeof raw.vehicleId === 'string' ? raw.vehicleId.slice(0, 24) : 'sedan',
+    vehicleId:
+      typeof raw.vehicleId === 'string' && VALID_CLOUD_RACER_IDS.has(raw.vehicleId)
+        ? raw.vehicleId
+        : 'sedan',
     primaryColor: typeof raw.primaryColor === 'string' ? raw.primaryColor.slice(0, 16) : '#ef4444',
     accentColor: typeof raw.accentColor === 'string' ? raw.accentColor.slice(0, 16) : '#fef08a',
     avatarId: typeof raw.avatarId === 'string' ? raw.avatarId.slice(0, 48) : 'default_hero',
@@ -504,138 +867,8 @@ function sanitizeCloudProfile(raw = {}, fallbackName = 'Player') {
       SAFE_AVATAR_RE.test(raw.avatarDataUrl)
         ? raw.avatarDataUrl
         : null,
-    ready: raw.ready !== undefined ? Boolean(raw.ready) : true,
+    ready: readyParsed !== undefined ? readyParsed : true,
   };
-  return out;
-}
-
-function defaultCloudRoomSettings() {
-  const enabledItems = {};
-  for (const ab of ABILITIES) enabledItems[ab.id] = true;
-  return {
-    biome: 'city',
-    aiCopsEnabled: true,
-    copIntensity: 1.0,
-    startStars: 1,
-    trafficDensity: 1.0,
-    itemBoxDensity: 1.2,
-    sugarBoxRate: 1.0,
-    nukeKillDoubleOdds: true,
-    instantCopMissileReload: false,
-    gravityMult: 1.0,
-    worldSeed: Math.floor(100000 + Math.random() * 900000),
-    enabledItems,
-    itemWeights: createDefaultItemWeights(),
-    lobbyRules: {
-      lockStats: true,
-      allowCarChoice: true,
-      allowModeChoice: true,
-      allowCustomPhotos: true,
-      allowPlayerCops: true,
-      shareHostSounds: true,
-      universalSpeedMult: 1.0,
-      universalDriftMult: 1.0,
-      universalMassMult: 1.0,
-      universalScaleMult: 1.0,
-      universalVehicleId: 'sedan',
-      universalCharacterMode: 'car_driver',
-    },
-  };
-}
-
-function sanitizeCloudRoomSettings(current = {}, patch = {}) {
-  const base = { ...defaultCloudRoomSettings(), ...(current || {}) };
-  const next = { ...base };
-
-  if (patch.biome === 'city' || patch.biome === 'desert' || patch.biome === 'snow') {
-    next.biome = patch.biome;
-  }
-  if (patch.aiCopsEnabled !== undefined) {
-    next.aiCopsEnabled = Boolean(patch.aiCopsEnabled);
-  } else {
-    next.aiCopsEnabled = next.aiCopsEnabled !== false;
-  }
-  if (patch.copIntensity !== undefined && patch.copIntensity !== null && Number.isFinite(Number(patch.copIntensity))) {
-    next.copIntensity = Math.max(0.4, Math.min(2.0, Number(patch.copIntensity)));
-  }
-  if (patch.startStars !== undefined && patch.startStars !== null && Number.isFinite(Number(patch.startStars))) {
-    next.startStars = Math.max(1, Math.min(5, Math.round(Number(patch.startStars))));
-  }
-  if (patch.trafficDensity !== undefined && patch.trafficDensity !== null && Number.isFinite(Number(patch.trafficDensity))) {
-    next.trafficDensity = Math.max(0, Math.min(2.0, Number(patch.trafficDensity)));
-  }
-  if (patch.itemBoxDensity !== undefined && patch.itemBoxDensity !== null && Number.isFinite(Number(patch.itemBoxDensity))) {
-    next.itemBoxDensity = Math.round(Math.max(0.1, Math.min(5.0, Number(patch.itemBoxDensity))) * 100) / 100;
-  } else {
-    next.itemBoxDensity = Math.round(Math.max(0.1, Math.min(5.0, Number(next.itemBoxDensity ?? 1.2))) * 100) / 100;
-  }
-  if (patch.sugarBoxRate !== undefined && patch.sugarBoxRate !== null && Number.isFinite(Number(patch.sugarBoxRate))) {
-    next.sugarBoxRate = Math.round(Math.max(0.0, Math.min(5.0, Number(patch.sugarBoxRate))) * 100) / 100;
-  } else {
-    next.sugarBoxRate = Math.round(Math.max(0.0, Math.min(5.0, Number(next.sugarBoxRate ?? 1.0))) * 100) / 100;
-  }
-  if (patch.nukeKillDoubleOdds !== undefined) {
-    next.nukeKillDoubleOdds = Boolean(patch.nukeKillDoubleOdds);
-  } else {
-    next.nukeKillDoubleOdds = next.nukeKillDoubleOdds !== false;
-  }
-  if (patch.instantCopMissileReload !== undefined) {
-    next.instantCopMissileReload = Boolean(patch.instantCopMissileReload);
-  } else {
-    next.instantCopMissileReload = Boolean(next.instantCopMissileReload);
-  }
-  if (patch.gravityMult !== undefined && patch.gravityMult !== null && Number.isFinite(Number(patch.gravityMult))) {
-    next.gravityMult = Math.max(0.4, Math.min(1.6, Number(patch.gravityMult)));
-  }
-  if (patch.worldSeed !== undefined && patch.worldSeed !== null && Number.isFinite(Number(patch.worldSeed))) {
-    next.worldSeed = Math.floor(Math.abs(Number(patch.worldSeed))) || 777123;
-  }
-  if (patch.enabledItems && typeof patch.enabledItems === 'object') {
-    next.enabledItems = { ...(next.enabledItems || {}) };
-    for (const [k, v] of Object.entries(patch.enabledItems)) {
-      next.enabledItems[k] = Boolean(v);
-    }
-  }
-  if (patch.itemWeights && typeof patch.itemWeights === 'object') {
-    next.itemWeights = cloneItemWeights({ ...(next.itemWeights || {}), ...patch.itemWeights });
-  } else {
-    next.itemWeights = cloneItemWeights(next.itemWeights);
-  }
-  if (patch.lobbyRules && typeof patch.lobbyRules === 'object') {
-    const curR = next.lobbyRules || {};
-    const pr = patch.lobbyRules;
-    next.lobbyRules = {
-      lockStats: pr.lockStats !== undefined ? Boolean(pr.lockStats) : curR.lockStats !== false,
-      allowCarChoice: pr.allowCarChoice !== undefined ? Boolean(pr.allowCarChoice) : curR.allowCarChoice !== false,
-      allowModeChoice: pr.allowModeChoice !== undefined ? Boolean(pr.allowModeChoice) : curR.allowModeChoice !== false,
-      allowCustomPhotos: pr.allowCustomPhotos !== undefined ? Boolean(pr.allowCustomPhotos) : curR.allowCustomPhotos !== false,
-      allowPlayerCops: pr.allowPlayerCops !== undefined ? Boolean(pr.allowPlayerCops) : curR.allowPlayerCops !== false,
-      shareHostSounds: pr.shareHostSounds !== undefined ? Boolean(pr.shareHostSounds) : curR.shareHostSounds !== false,
-      universalSpeedMult: Number.isFinite(Number(pr.universalSpeedMult))
-        ? Math.max(0.6, Math.min(1.7, Number(pr.universalSpeedMult)))
-        : curR.universalSpeedMult ?? 1.0,
-      universalDriftMult: Number.isFinite(Number(pr.universalDriftMult))
-        ? Math.max(0.6, Math.min(1.7, Number(pr.universalDriftMult)))
-        : curR.universalDriftMult ?? 1.0,
-      universalMassMult: Number.isFinite(Number(pr.universalMassMult))
-        ? Math.max(0.6, Math.min(1.9, Number(pr.universalMassMult)))
-        : curR.universalMassMult ?? 1.0,
-      universalScaleMult: Number.isFinite(Number(pr.universalScaleMult))
-        ? Math.max(0.65, Math.min(1.7, Number(pr.universalScaleMult)))
-        : curR.universalScaleMult ?? 1.0,
-      universalVehicleId:
-        typeof pr.universalVehicleId === 'string'
-          ? pr.universalVehicleId.slice(0, 24)
-          : curR.universalVehicleId || 'sedan',
-      universalCharacterMode:
-        pr.universalCharacterMode === 'photo_car' || pr.universalCharacterMode === 'runner'
-          ? pr.universalCharacterMode
-          : pr.universalCharacterMode === 'car_driver'
-            ? 'car_driver'
-            : curR.universalCharacterMode || 'car_driver',
-    };
-  }
-  return next;
 }
 
 class MqttWssClient {
@@ -649,6 +882,7 @@ class MqttWssClient {
     this._pingTimer = null;
     this._pktId = 1;
     this._subWaiters = new Map();
+    this._txQueue = [];
   }
 
   async connect(brokers = CLOUD_MQTT_BROKERS) {
@@ -827,7 +1061,7 @@ class MqttWssClient {
     });
   }
 
-  publish(topic, obj, qos = 0) {
+  publish(topic, obj, qos = 0, coalesceKey = null) {
     const tBytes = textEncoder.encode(topic);
     const pBytes = textEncoder.encode(JSON.stringify(obj));
     let body;
@@ -850,7 +1084,13 @@ class MqttWssClient {
     }
     const pkt = concatUint8(new Uint8Array([hdrByte, ...encodeMqttVarLen(body.length)]), body);
     if (!this._txQueue) this._txQueue = [];
-    this._txQueue.push(pkt);
+    if (coalesceKey) {
+      const idx = this._txQueue.findIndex((entry) => entry && entry.coalesceKey === coalesceKey);
+      if (idx !== -1) {
+        this._txQueue.splice(idx, 1);
+      }
+    }
+    this._txQueue.push({ pkt, coalesceKey: coalesceKey || null });
     this._drainTxQueue();
   }
 
@@ -890,7 +1130,8 @@ class MqttWssClient {
       return;
     }
 
-    const pkt = this._txQueue.shift();
+    const entry = this._txQueue.shift();
+    const pkt = entry && entry.pkt ? entry.pkt : entry;
     this._lastSendAt = now;
     this._sentTimestamps.push(now);
     if (pkt.length > 32768) this._lastHugeSendAt = now;
@@ -946,6 +1187,11 @@ export class MultiplayerClient {
     this.networkInfo = null;
 
     this.remoteSnapshots = new Map(); // playerId -> { history: [...], latest }
+    this._matchRoster = new Map(); // playerId -> { playerRole, copVehicleId, alive } (immutable during active match)
+    this._eliminatedIds = new Set();
+    this._remoteAirborneState = new Map(); // playerId -> { airborneSince, prevY, flatCount }
+    this._recentNukeTargets = new Map(); // playerId -> { x, z, at }
+    this._lastLocalPos = null;
     this.listeners = new Map();
     this._sendQueue = [];
     this._shouldReconnect = false;
@@ -953,6 +1199,7 @@ export class MultiplayerClient {
     this._reconnectTimer = null;
     this._lastStateSentAt = 0;
     this._lastProfile = null;
+    this._matchLiveStartAt = 0;
 
     // Cloud Host-Coordinator state (used when playing on 24/7 static HTTPS page!)
     this._cloudHostRoom = null;
@@ -1318,6 +1565,8 @@ export class MultiplayerClient {
     }
     this._cloudHostRoom = null;
     this.remoteSnapshots.clear();
+    this._matchRoster.clear();
+    this._remoteAirborneState.clear();
     this.roomCode = null;
     this.roomState = null;
     if (this.mqtt) {
@@ -1389,7 +1638,20 @@ export class MultiplayerClient {
     if (!this.mqtt || !code) return;
     const isHighFreqState = packet?.env === 'peer' && packet?.msg?.type === 'player_state';
     if (isHighFreqState && (!this.mqtt.connected || (this.mqtt._txQueue?.length || 0) >= 4)) return;
-    this.mqtt.publish(this._roomTopic(code), packet, 0);
+    let coalesceKey = null;
+    if (
+      Array.isArray(this.mqtt._txQueue) &&
+      packet?.env === 'h2c' &&
+      !packet?.targetId &&
+      (packet?.msg?.type === 'room_settings_updated' || packet?.msg?.type === 'room_state')
+    ) {
+      coalesceKey = `h2c:${packet.msg.type}`;
+    }
+    if (coalesceKey) {
+      this.mqtt.publish(this._roomTopic(code), packet, 0, coalesceKey);
+    } else {
+      this.mqtt.publish(this._roomTopic(code), packet, 0);
+    }
   }
 
   _serializeCloudRoom(room, includeAvatars = false) {
@@ -1402,14 +1664,17 @@ export class MultiplayerClient {
         this._cloudAvatarBook.set(id, member.profile.avatarDataUrl);
       }
       const isHost = id === room.hostId;
+      const matchPart = this._isCloudHostMatchActive(room) ? room.match?.participants?.get(id) : null;
+      const rawRole = matchPart?.playerRole || member.profile.playerRole || 'runner';
       const effectiveRole =
         rules.allowPlayerCops === false && !isHost
           ? 'runner'
-          : member.profile.playerRole === 'cop'
+          : rawRole === 'cop'
             ? 'cop'
             : 'runner';
-      const effectiveCopVeh = VALID_CLOUD_COP_IDS.has(member.profile.copVehicleId)
-        ? member.profile.copVehicleId
+      const rawCopVeh = matchPart?.copVehicleId || member.profile.copVehicleId || 'cop_heli';
+      const effectiveCopVeh = VALID_CLOUD_COP_IDS.has(rawCopVeh)
+        ? rawCopVeh
         : 'cop_heli';
       const effectiveMode =
         effectiveRole === 'cop'
@@ -1420,7 +1685,9 @@ export class MultiplayerClient {
       const effectiveVeh =
         rules.allowCarChoice === false
           ? rules.universalVehicleId || 'sedan'
-          : member.profile.vehicleId;
+          : VALID_CLOUD_RACER_IDS.has(member.profile.vehicleId)
+            ? member.profile.vehicleId
+            : 'sedan';
       players.push({
         id,
         name: member.profile.name,
@@ -1459,12 +1726,922 @@ export class MultiplayerClient {
     });
   }
 
+  _getCloudMatchMaxSurvival(room) {
+    if (!room?.match) return { isLive: false, elapsed: 0, maxAllowed: 0 };
+    const isLive = Boolean(
+      room.state !== 'countdown' &&
+        room.match.liveStartAt > 0 &&
+        Date.now() >= room.match.liveStartAt
+    );
+    if (!isLive) return { isLive: false, elapsed: 0, maxAllowed: 0 };
+    const elapsed = clampNum((Date.now() - room.match.liveStartAt) / 1000, 0, 86400, 0);
+    return { isLive: true, elapsed, maxAllowed: Math.min(86400, elapsed + 2.0) };
+  }
+
+  _isCloudHostMatchActive(room = this._cloudHostRoom) {
+    return Boolean(
+      room &&
+        (room.state === 'countdown' ||
+          room.state === 'playing' ||
+          (room.match && !room.match.finished))
+    );
+  }
+
+  _isClientMatchActive() {
+    return Boolean(
+      this._isCloudHostMatchActive(this._cloudHostRoom) ||
+        this._matchRoster.size > 0 ||
+        this.roomState?.state === 'countdown' ||
+        this.roomState?.state === 'playing'
+    );
+  }
+
+  _captureMatchRoster(players = []) {
+    this._matchRoster.clear();
+    if (!Array.isArray(players)) return;
+    for (const p of players) {
+      if (!p || !p.id) continue;
+      this._matchRoster.set(p.id, {
+        playerRole: p.playerRole === 'cop' ? 'cop' : 'runner',
+        copVehicleId: VALID_CLOUD_COP_IDS.has(p.copVehicleId) ? p.copVehicleId : 'cop_heli',
+        alive: p.alive !== false,
+      });
+    }
+  }
+
+  _isParticipantEliminated(playerId) {
+    if (!playerId) return false;
+    if (this._eliminatedIds?.has(playerId)) return true;
+    if (this._cloudHostRoom?.match) {
+      const part = this._cloudHostRoom.match.participants?.get(playerId);
+      if (part && part.alive === false) return true;
+    }
+    if (this._isClientMatchActive()) {
+      const rosterEntry = this._matchRoster?.get(playerId);
+      if (rosterEntry && rosterEntry.alive === false) return true;
+      const snap = this.remoteSnapshots?.get(playerId)?.latest;
+      if (snap && snap.alive === false) return true;
+    }
+    return false;
+  }
+
+  _isSpatialAbilityTeleported(playerId, evId, evPayload) {
+    if (!playerId || !evPayload || !SPATIAL_ORIGIN_BOUNDED_ABILITIES.has(evId)) return false;
+    const snap = this.remoteSnapshots?.get(playerId)?.latest;
+    let refX = snap && Number.isFinite(snap.x) ? snap.x : null;
+    let refZ = snap && Number.isFinite(snap.z) ? snap.z : null;
+    if (refX === null || refZ === null) {
+      const rosterEntry = this.roomState?.players?.find((p) => p && p.id === playerId);
+      const matchPart = this._cloudHostRoom?.match?.participants?.get(playerId);
+      const idx = Number.isFinite(matchPart?.spawnIndex)
+        ? matchPart.spawnIndex
+        : Number.isFinite(rosterEntry?.spawnIndex)
+          ? rosterEntry.spawnIndex
+          : 0;
+      const gridPos = getSpawnGridPos(idx);
+      refX = gridPos.x;
+      refZ = gridPos.z;
+    }
+    return Math.hypot((Number(evPayload.x) || 0) - refX, (Number(evPayload.z) || 0) - refZ) > 95;
+  }
+
+  _getSenderRefPos(playerId, isLocalSender = false) {
+    if (isLocalSender) {
+      if (this._lastLocalPos && Number.isFinite(this._lastLocalPos.x) && Number.isFinite(this._lastLocalPos.z)) {
+        return this._lastLocalPos;
+      }
+    } else if (playerId) {
+      const snap = this.remoteSnapshots?.get(playerId)?.latest;
+      if (snap && Number.isFinite(snap.x) && Number.isFinite(snap.z)) {
+        return { x: snap.x, z: snap.z };
+      }
+    }
+    const rosterEntry = playerId ? this.roomState?.players?.find((p) => p && p.id === playerId) : null;
+    const matchPart = playerId ? this._cloudHostRoom?.match?.participants?.get(playerId) : null;
+    const idx = Number.isFinite(matchPart?.spawnIndex)
+      ? matchPart.spawnIndex
+      : Number.isFinite(rosterEntry?.spawnIndex)
+        ? rosterEntry.spawnIndex
+        : 0;
+    return getSpawnGridPos(idx);
+  }
+
+  _parseBuildingChunkCenter(entry) {
+    if (!entry || typeof entry.buildingId !== 'string' || !entry.buildingId.includes(':')) {
+      return null;
+    }
+    const idChunkStr = entry.buildingId.slice(0, entry.buildingId.lastIndexOf(':'));
+    const parts = idChunkStr.split(',');
+    if (parts.length !== 2 || !/^-?\d+$/.test(parts[0]) || !/^-?\d+$/.test(parts[1])) {
+      return null;
+    }
+    const cx = Number(parts[0]);
+    const cz = Number(parts[1]);
+    if (!Number.isInteger(cx) || !Number.isInteger(cz)) return null;
+    if (typeof entry.chunkKey === 'string' && entry.chunkKey.trim() && entry.chunkKey.trim() !== idChunkStr) {
+      return { mismatch: true };
+    }
+    return { x: cx * 60 + 30, z: cz * 60 + 30, chunkKey: idChunkStr };
+  }
+
+  _isBuildingDamageAllowedInRange(playerId, cleanPayload, isLocalSender = false) {
+    const refPos = this._getSenderRefPos(playerId, isLocalSender);
+    const rawRecentNuke = playerId ? this._recentNukeTargets?.get(playerId) || null : null;
+    let recentNuke = rawRecentNuke;
+    if (rawRecentNuke && rawRecentNuke.targetId) {
+      const isTargetLocal = Boolean(this.playerId && rawRecentNuke.targetId === this.playerId);
+      const liveTargetPos = isTargetLocal
+        ? this._lastLocalPos
+        : this.remoteSnapshots?.get(rawRecentNuke.targetId)?.latest;
+      if (liveTargetPos && Number.isFinite(liveTargetPos.x) && Number.isFinite(liveTargetPos.z)) {
+        recentNuke = { ...rawRecentNuke, x: liveTargetPos.x, z: liveTargetPos.z };
+      }
+    }
+    const checkEntry = (entry) => {
+      if (!entry) return false;
+      const nukeOk =
+        entry.cause === 'tactical_nuke' &&
+        recentNuke &&
+        Date.now() - recentNuke.at <= 15000 &&
+        Number.isFinite(recentNuke.x) &&
+        Number.isFinite(recentNuke.z);
+      const inDist = (px, pz, maxD) =>
+        Math.hypot(px - refPos.x, pz - refPos.z) <= maxD ||
+        (nukeOk && Math.hypot(px - recentNuke.x, pz - recentNuke.z) <= 180);
+      const hasCoords = Number.isFinite(entry.x) && Number.isFinite(entry.z);
+      const hasImpactCoords = Number.isFinite(entry.impactX) && Number.isFinite(entry.impactZ);
+      if (hasCoords && !inDist(entry.x, entry.z, 600)) return false;
+      if (hasImpactCoords && !inDist(entry.impactX, entry.impactZ, 600)) return false;
+      const cc = this._parseBuildingChunkCenter(entry);
+      if (cc?.mismatch) return false;
+      if (cc) {
+        if (!inDist(cc.x, cc.z, 650)) return false;
+      } else {
+        if (typeof entry.chunkKey === 'string' && entry.chunkKey.trim()) return false;
+        if (!hasCoords && !hasImpactCoords) return false;
+      }
+      return true;
+    };
+    if (cleanPayload.buildingId && !checkEntry(cleanPayload)) return false;
+    if (Array.isArray(cleanPayload.events)) {
+      for (const item of cleanPayload.events) {
+        if (!checkEntry(item)) return false;
+      }
+    }
+    return true;
+  }
+
+  _resolveNonFlyingY(playerId, rawY, safeVy, safeGroundY, claimedFlying, trackAirborne = true, rawX = undefined, rawZ = undefined, isRunner = false) {
+    let tracker = this._remoteAirborneState.get(playerId);
+    if (!tracker) {
+      tracker = {
+        airborneSince: null,
+        prevY: null,
+        prevVy: null,
+        prevGroundY: null,
+        prevX: null,
+        prevZ: null,
+        flatSkipCooldown: 0,
+        flatCount: 0,
+        oscCount: 0,
+        prevDir: 0,
+        vyFlipCount: 0,
+        wasBallistic: false,
+        apexStartAt: null,
+        hoverClamped: false,
+        groundedSince: null,
+        negVyMinY: null,
+        posVyMaxY: null,
+      };
+      if (trackAirborne) this._remoteAirborneState.set(playerId, tracker);
+    }
+    if (tracker.prevX === undefined) tracker.prevX = null;
+    if (tracker.prevZ === undefined) tracker.prevZ = null;
+    if (tracker.flatSkipCooldownUntil === undefined) tracker.flatSkipCooldownUntil = 0;
+    if (tracker.elevatedGroundSince === undefined) tracker.elevatedGroundSince = null;
+    if (tracker.elevatedGroundDist === undefined) tracker.elevatedGroundDist = 0;
+    if (tracker.elevatedGroundStationarySince === undefined) tracker.elevatedGroundStationarySince = null;
+    if (tracker.elevatedGroundAnchorX === undefined) tracker.elevatedGroundAnchorX = null;
+    if (tracker.elevatedGroundAnchorZ === undefined) tracker.elevatedGroundAnchorZ = null;
+    if (tracker.elevatedGroundExitSince === undefined) tracker.elevatedGroundExitSince = null;
+    if (tracker.elevatedGroundCooldownUntil === undefined) tracker.elevatedGroundCooldownUntil = 0;
+    if (tracker.elevatedGroundLatched === undefined) tracker.elevatedGroundLatched = false;
+    if (tracker.elevatedGroundEnteredFromBelow === undefined) tracker.elevatedGroundEnteredFromBelow = false;
+    if (tracker.elevatedFromFlatEntry === undefined) tracker.elevatedFromFlatEntry = false;
+    if (tracker.elevatedFromLowVy === undefined) tracker.elevatedFromLowVy = false;
+    if (tracker.elevatedFromSubSugarVy === undefined) tracker.elevatedFromSubSugarVy = false;
+    const safeX = rawX !== undefined && rawX !== null && Number.isFinite(Number(rawX)) ? clampNum(rawX, -5000, 5000, 0) : null;
+    const safeZ = rawZ !== undefined && rawZ !== null && Number.isFinite(Number(rawZ)) ? clampNum(rawZ, -5000, 5000, 0) : null;
+    const roomSettings = this._cloudHostRoom?.settings || this.roomState?.settings;
+    const gravityMult = clampNum(roomSettings?.gravityMult, 0.4, 1.6, 1.0);
+    const maxApexMs = Math.round(450 / Math.max(0.5, gravityMult));
+    const maxAirborneMs = Math.round(2500 / Math.min(1.0, Math.max(0.4, gravityMult)));
+    const nowMs = Date.now();
+    const clampedY = clampNum(rawY, -20, 45, 0);
+
+    const prevElevatedEnteredFromBelow = Boolean(tracker.elevatedGroundEnteredFromBelow);
+    const prevElevatedFromFlat = Boolean(tracker.elevatedFromFlatEntry);
+    const prevElevatedFromLowVy = Boolean(tracker.elevatedFromLowVy);
+    const prevElevatedFromSubSugarVy = Boolean(tracker.elevatedFromSubSugarVy);
+    let effectiveGroundY = clampNum(safeGroundY, -5, 5.05, 0);
+    const dxz =
+      tracker.prevX !== null && tracker.prevZ !== null && safeX !== null && safeZ !== null
+        ? Math.hypot(safeX - tracker.prevX, safeZ - tracker.prevZ)
+        : null;
+    if (tracker.hoverClamped && effectiveGroundY > (tracker.prevGroundY ?? 0) + 0.5) {
+      effectiveGroundY = Math.max(0, tracker.prevGroundY ?? 0);
+    }
+    const occupyingElevatedSurface =
+      effectiveGroundY > 2.2 &&
+      (clampedY <= effectiveGroundY + 0.4 ||
+        (tracker.hoverClamped && tracker.prevGroundY !== null && tracker.prevGroundY > 2.2));
+
+    const latchHoverClamp = () => {
+      if (trackAirborne) {
+        if (tracker.elevatedGroundSince !== null || prevElevatedEnteredFromBelow || prevElevatedFromFlat || prevElevatedFromLowVy) {
+          tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+        }
+        tracker.hoverClamped = true;
+        tracker.groundedSince = null;
+        tracker.wasBallistic = false;
+        tracker.apexStartAt = null;
+        tracker.flatCount = 0;
+        tracker.oscCount = 0;
+        tracker.prevDir = 0;
+        tracker.vyFlipCount = 0;
+        tracker.negVyMinY = null;
+        tracker.posVyMaxY = null;
+        tracker.prevY = effectiveGroundY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = effectiveGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+      }
+      return effectiveGroundY;
+    };
+
+    if (occupyingElevatedSurface) {
+      if (trackAirborne) {
+        tracker.elevatedGroundExitSince = null;
+        if (tracker.prevGroundY !== null && tracker.prevGroundY <= 2.2) {
+          tracker.elevatedGroundEnteredFromBelow = true;
+          if (
+            tracker.prevGroundY <= 0.001
+              ? tracker.prevVy === null || tracker.prevVy <= 5.0
+              : tracker.prevVy === null || Math.abs(tracker.prevVy) <= 2.0
+          ) {
+            tracker.elevatedFromFlatEntry = true;
+          }
+          if (safeVy < 10.0 || (tracker.prevGroundY > 0.001 && (tracker.prevVy === null || tracker.prevVy < 9.5))) {
+            tracker.elevatedFromLowVy = true;
+          }
+          if (safeVy < 11.5 || (tracker.prevGroundY > 0.001 && (tracker.prevVy === null || tracker.prevVy < 12.0))) {
+            tracker.elevatedFromSubSugarVy = true;
+          }
+        }
+      }
+      let latchElevated =
+        tracker.elevatedGroundLatched ||
+        (nowMs < (tracker.elevatedGroundCooldownUntil || 0) &&
+          (tracker.prevY === null || tracker.prevY < effectiveGroundY - 0.3 || tracker.prevVy === null || tracker.prevVy > -5.0));
+      if (
+        !latchElevated &&
+        tracker.prevGroundY !== null &&
+        effectiveGroundY > tracker.prevGroundY + 0.6 &&
+        (tracker.prevY === null || tracker.prevY < effectiveGroundY - 0.3)
+      ) {
+        const minRampDxz = (effectiveGroundY - tracker.prevGroundY) * 2.95;
+        if (dxz === null || dxz < minRampDxz) {
+          latchElevated = true;
+        }
+      }
+      if (!latchElevated && safeX !== null && safeZ !== null) {
+        const anchorX = tracker.elevatedGroundAnchorX;
+        const anchorZ = tracker.elevatedGroundAnchorZ;
+        const statSince = tracker.elevatedGroundStationarySince;
+        if (anchorX === null || anchorZ === null || statSince === null) {
+          if (trackAirborne) {
+            tracker.elevatedGroundAnchorX = safeX;
+            tracker.elevatedGroundAnchorZ = safeZ;
+            tracker.elevatedGroundStationarySince = nowMs;
+          }
+        } else {
+          const anchorDist = Math.hypot(safeX - anchorX, safeZ - anchorZ);
+          if (anchorDist >= 0.15) {
+            if (trackAirborne) {
+              tracker.elevatedGroundAnchorX = safeX;
+              tracker.elevatedGroundAnchorZ = safeZ;
+              tracker.elevatedGroundStationarySince = nowMs;
+            }
+          } else if (nowMs - statSince >= 250) {
+            latchElevated = true;
+          }
+        }
+      }
+      if (!latchElevated) {
+        const elSince = tracker.elevatedGroundSince !== null ? tracker.elevatedGroundSince : nowMs;
+        const wasTrackingElevated =
+          (tracker.prevGroundY !== null && tracker.prevGroundY > 2.2) ||
+          tracker.elevatedGroundSince !== null;
+        const nextDist = wasTrackingElevated ? (tracker.elevatedGroundDist || 0) + (dxz || 0) : 0;
+        if (trackAirborne) {
+          if (tracker.elevatedGroundSince === null) tracker.elevatedGroundSince = elSince;
+          tracker.elevatedGroundDist = nextDist;
+        }
+        if (nowMs - elSince > 5000 || nextDist > 16.0) {
+          latchElevated = true;
+        }
+      }
+      if (latchElevated) {
+        if (trackAirborne) {
+          tracker.elevatedGroundLatched = true;
+          tracker.elevatedGroundCooldownUntil = nowMs + 1000;
+        }
+        effectiveGroundY = 0;
+        return latchHoverClamp();
+      }
+    } else {
+      if (effectiveGroundY > 2.2 && (tracker.elevatedGroundLatched || nowMs < (tracker.elevatedGroundCooldownUntil || 0))) {
+        effectiveGroundY = 0;
+      }
+      const hasElevatedState =
+        tracker.elevatedGroundSince !== null ||
+        tracker.elevatedGroundLatched ||
+        tracker.elevatedGroundEnteredFromBelow ||
+        tracker.elevatedFromFlatEntry ||
+        tracker.elevatedFromLowVy ||
+        (tracker.elevatedGroundDist || 0) > 0;
+      if (effectiveGroundY <= 0.1) {
+        if (trackAirborne && hasElevatedState) {
+          const isBallisticExit = clampedY > effectiveGroundY + 0.4 && safeVy >= 3.0;
+          if (
+            tracker.elevatedGroundLatched ||
+            (tracker.elevatedGroundSince !== null && !tracker.wasBallistic && !isBallisticExit) ||
+            tracker.elevatedFromFlatEntry ||
+            tracker.elevatedFromLowVy
+          ) {
+            tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+          }
+          tracker.elevatedGroundSince = null;
+          tracker.elevatedGroundDist = 0;
+          tracker.elevatedGroundStationarySince = null;
+          tracker.elevatedGroundAnchorX = null;
+          tracker.elevatedGroundAnchorZ = null;
+          tracker.elevatedGroundExitSince = null;
+          tracker.elevatedGroundLatched = false;
+          tracker.elevatedGroundEnteredFromBelow = false;
+          tracker.elevatedFromFlatEntry = false;
+          tracker.elevatedFromLowVy = false;
+          tracker.elevatedFromSubSugarVy = false;
+        }
+      } else if (effectiveGroundY <= 2.2 && hasElevatedState) {
+        const exitSince = tracker.elevatedGroundExitSince !== null ? tracker.elevatedGroundExitSince : nowMs;
+        const nextDist = (tracker.elevatedGroundDist || 0) + (dxz || 0);
+        if (trackAirborne) {
+          if (tracker.elevatedGroundExitSince === null) tracker.elevatedGroundExitSince = exitSince;
+          tracker.elevatedGroundDist = nextDist;
+        }
+        if (nowMs - exitSince >= 400) {
+          if (trackAirborne) {
+            if (tracker.elevatedGroundSince !== null || tracker.elevatedGroundLatched) {
+              tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+            }
+            tracker.elevatedGroundSince = null;
+            tracker.elevatedGroundDist = 0;
+            tracker.elevatedGroundStationarySince = null;
+            tracker.elevatedGroundAnchorX = null;
+            tracker.elevatedGroundAnchorZ = null;
+            tracker.elevatedGroundExitSince = null;
+            tracker.elevatedGroundLatched = false;
+            tracker.elevatedGroundEnteredFromBelow = false;
+            tracker.elevatedFromFlatEntry = false;
+            tracker.elevatedFromLowVy = false;
+            tracker.elevatedFromSubSugarVy = false;
+          }
+        } else if (
+          tracker.elevatedGroundLatched ||
+          nowMs < (tracker.elevatedGroundCooldownUntil || 0) ||
+          (tracker.elevatedGroundSince !== null && (nowMs - tracker.elevatedGroundSince > 5000 || nextDist > 16.0))
+        ) {
+          if (trackAirborne) {
+            tracker.elevatedGroundLatched = true;
+            tracker.elevatedGroundCooldownUntil = Math.max(tracker.elevatedGroundCooldownUntil || 0, nowMs + 1000);
+          }
+          effectiveGroundY = 0;
+          if (clampedY > 2.2) {
+            return latchHoverClamp();
+          }
+        }
+      }
+    }
+
+    if (claimedFlying) {
+      return latchHoverClamp();
+    }
+    const onRampSurface =
+      effectiveGroundY > 0.001 &&
+      !(effectiveGroundY > 2.2 && !tracker.elevatedGroundEnteredFromBelow && safeVy > 8.0 && (tracker.prevY === null || tracker.prevY < effectiveGroundY - 0.3)) &&
+      !(effectiveGroundY > 2.2 && safeVy > 30.5) &&
+      (clampedY <= effectiveGroundY + 0.05 || (clampedY <= effectiveGroundY + 0.15 && safeVy >= -1.5));
+    const onGroundSurface = (clampedY <= effectiveGroundY + 0.4 && Math.abs(safeVy) < 1.5) || onRampSurface;
+
+    if (tracker.hoverClamped) {
+      if (effectiveGroundY > (tracker.prevGroundY ?? 0) + 0.5) {
+        effectiveGroundY = Math.max(0, tracker.prevGroundY ?? 0);
+      }
+      if (onGroundSurface && Math.abs(safeVy) < 1.5) {
+        if (!trackAirborne) return clampedY;
+        if (tracker.groundedSince === null) {
+          tracker.groundedSince = nowMs;
+        }
+        if (nowMs - tracker.groundedSince >= 300) {
+          tracker.hoverClamped = false;
+          tracker.airborneSince = null;
+          tracker.wasBallistic = false;
+          tracker.apexStartAt = null;
+          tracker.flatCount = 0;
+          tracker.oscCount = 0;
+          tracker.prevDir = 0;
+          tracker.vyFlipCount = 0;
+          tracker.negVyMinY = null;
+          tracker.posVyMaxY = null;
+          tracker.prevY = clampedY;
+          tracker.prevVy = safeVy;
+          tracker.prevGroundY = effectiveGroundY;
+          tracker.prevX = safeX;
+          tracker.prevZ = safeZ;
+          return clampedY;
+        }
+        tracker.prevY = clampedY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = effectiveGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+        return clampedY;
+      }
+      if (trackAirborne) {
+        tracker.groundedSince = null;
+        tracker.prevY = effectiveGroundY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = effectiveGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+      }
+      return effectiveGroundY;
+    }
+
+    if (onGroundSurface) {
+      if (!trackAirborne) return clampedY;
+      if (tracker.airborneSince === null) {
+        tracker.groundedSince = nowMs;
+        tracker.prevY = clampedY;
+        tracker.prevVy = safeVy;
+        tracker.prevGroundY = effectiveGroundY;
+        tracker.prevX = safeX;
+        tracker.prevZ = safeZ;
+        tracker.flatCount = 0;
+        tracker.oscCount = 0;
+        tracker.prevDir = 0;
+        tracker.vyFlipCount = 0;
+        tracker.wasBallistic = false;
+        tracker.apexStartAt = null;
+        tracker.negVyMinY = null;
+        tracker.posVyMaxY = null;
+        return clampedY;
+      }
+      if (tracker.groundedSince === null) {
+        tracker.groundedSince = nowMs;
+      }
+      const teleportDropToGround =
+        !onRampSurface &&
+        tracker.prevY !== null &&
+        tracker.prevY > effectiveGroundY + 2.0 &&
+        tracker.prevVy !== null &&
+        tracker.prevVy > -1.5 &&
+        Math.abs(safeVy) < 1.5;
+      if (teleportDropToGround) {
+        return latchHoverClamp();
+      }
+      const genuineGroundTouch =
+        clampedY <= effectiveGroundY + 0.35 &&
+        tracker.flatCount === 0 &&
+        tracker.prevY !== null &&
+        tracker.prevY <= effectiveGroundY + 8.5 &&
+        !(tracker.prevY > effectiveGroundY + 2.0 && tracker.prevVy !== null && tracker.prevVy > -2.0) &&
+        ((Math.abs(safeVy) < 1.5 &&
+          (tracker.prevVy === null || tracker.prevVy <= 0 || tracker.prevY <= effectiveGroundY + 0.4)) ||
+          (onRampSurface &&
+            (tracker.prevVy === null ||
+              tracker.prevVy <= 0 ||
+              tracker.prevY <= (tracker.prevGroundY ?? effectiveGroundY) + 0.4)));
+      if (nowMs - tracker.groundedSince >= 300 || genuineGroundTouch) {
+        tracker.airborneSince = null;
+        tracker.wasBallistic = false;
+        tracker.apexStartAt = null;
+        tracker.flatCount = 0;
+        tracker.oscCount = 0;
+        tracker.prevDir = 0;
+        tracker.vyFlipCount = 0;
+      }
+      tracker.apexStartAt = null;
+      tracker.negVyMinY = null;
+      tracker.posVyMaxY = null;
+      tracker.prevY = clampedY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = effectiveGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+      return clampedY;
+    }
+
+    if (trackAirborne) tracker.groundedSince = null;
+
+    if (trackAirborne && tracker.airborneSince === null) {
+      tracker.airborneSince = nowMs;
+    }
+    const airborneMs = tracker.airborneSince !== null ? nowMs - tracker.airborneSince : 0;
+
+    const nextWasBallistic =
+      tracker.wasBallistic ||
+      (safeVy >= 3.0 && (tracker.prevY === null || clampedY >= tracker.prevY - 0.05)) ||
+      (tracker.prevVy !== null && tracker.prevVy >= 3.0 && tracker.prevY !== null && clampedY >= tracker.prevY - 0.05);
+    if (trackAirborne) tracker.wasBallistic = nextWasBallistic;
+
+    const nextNegMin =
+      safeVy < -1.0
+        ? tracker.negVyMinY === null
+          ? clampedY
+          : Math.min(tracker.negVyMinY, clampedY)
+        : null;
+    const nextPosMax =
+      safeVy > 1.0
+        ? tracker.posVyMaxY === null
+          ? clampedY
+          : Math.max(tracker.posVyMaxY, clampedY)
+        : null;
+    if (trackAirborne) {
+      tracker.negVyMinY = nextNegMin;
+      tracker.posVyMaxY = nextPosMax;
+    }
+
+    const isGroundRebound =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      clampedY <= effectiveGroundY + 0.05 &&
+      tracker.prevVy < 0 &&
+      safeVy > 0 &&
+      safeVy <= 8.0;
+
+    if (safeVy > 38) {
+      return latchHoverClamp();
+    }
+    let nextVyFlip = tracker.vyFlipCount || 0;
+    if (!isGroundRebound && tracker.prevVy !== null && tracker.prevVy < -1.0 && safeVy > 1.0) {
+      if (safeVy - tracker.prevVy > 36 || nextVyFlip >= 1) {
+        return latchHoverClamp();
+      }
+      nextVyFlip += 1;
+    }
+    if (trackAirborne) tracker.vyFlipCount = nextVyFlip;
+    const effPrevVy = tracker.prevVy !== null && tracker.prevVy > 0 ? Math.min(35, tracker.prevVy) : 0;
+    const apexHeadroom =
+      effPrevVy > 0
+        ? (effPrevVy * effPrevVy) / (2 * 38 * gravityMult) + 0.2
+        : 0.15;
+    const antiGravity =
+      (safeVy < -1.0 &&
+        tracker.prevY !== null &&
+        (clampedY > tracker.prevY + apexHeadroom || (nextNegMin !== null && clampedY > nextNegMin + 0.15))) ||
+      (safeVy > 1.0 &&
+        clampedY > effectiveGroundY + 0.4 &&
+        tracker.prevY !== null &&
+        ((tracker.prevVy !== null && tracker.prevVy >= 0 && clampedY < tracker.prevY - 0.15) ||
+          (nextPosMax !== null && clampedY < nextPosMax - 0.15)));
+    if (antiGravity) {
+      return latchHoverClamp();
+    }
+
+    let nextOsc = tracker.oscCount;
+    let nextDir = tracker.prevDir;
+    if (isGroundRebound) {
+      nextOsc = 0;
+      nextDir = 0;
+    } else {
+      const dy = tracker.prevY !== null ? clampedY - tracker.prevY : 0;
+      const dir = dy > 0.05 ? 1 : dy < -0.05 ? -1 : 0;
+      if (dir !== 0) {
+        if (nextDir !== 0 && dir !== nextDir) {
+          nextOsc += 1;
+        }
+        nextDir = dir;
+      }
+    }
+    if (trackAirborne) {
+      tracker.oscCount = nextOsc;
+      tracker.prevDir = nextDir;
+    }
+    if (nextOsc >= 2) {
+      return latchHoverClamp();
+    }
+
+    const prevOnGroundSurface =
+      tracker.prevGroundY !== null &&
+      tracker.prevY !== null &&
+      tracker.prevY <= tracker.prevGroundY + 0.4;
+    const prevOnRampSurface =
+      prevOnGroundSurface && tracker.prevGroundY > 0.001;
+    const ledgeRollOff =
+      !nextWasBallistic &&
+      safeVy < 0 &&
+      prevOnGroundSurface &&
+      (tracker.prevGroundY > effectiveGroundY + 0.2 || clampedY <= effectiveGroundY + 2.0) &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0 &&
+      clampedY <= tracker.prevY &&
+      tracker.prevVy - safeVy >=
+        Math.max(
+          0.01,
+          38 * gravityMult * (Math.max(0, (tracker.prevY - clampedY) - Math.max(0, tracker.prevGroundY - effectiveGroundY)) / Math.max(0.2, Math.abs(safeVy))) * 0.4
+        );
+    const effBallistic = nextWasBallistic || ledgeRollOff;
+    if (trackAirborne && ledgeRollOff) tracker.wasBallistic = true;
+
+    const prevFlatGroundSurface =
+      prevOnGroundSurface &&
+      !prevOnRampSurface &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0;
+    const hasRampCrossDistance =
+      tracker.prevX !== null &&
+      tracker.prevZ !== null &&
+      safeX !== null &&
+      safeZ !== null &&
+      Math.hypot(safeX - tracker.prevX, safeZ - tracker.prevZ) >= 12.0;
+    const flatRampSkipAllowed =
+      prevFlatGroundSurface &&
+      (onRampSurface || (hasRampCrossDistance && nowMs >= (tracker.flatSkipCooldownUntil || 0))) &&
+      clampedY <= (tracker.prevGroundY ?? 0) + 5.75 &&
+      safeVy >= 12.0 &&
+      safeVy <= 34.35 &&
+      (clampedY <= 4.64 || safeVy <= 33.25);
+    const lipBoost = isRunner ? 4.5 : 0;
+    const maxPossibleRampVy = 30.0 + lipBoost;
+    const maxRampEnergy = 5.0 + (maxPossibleRampVy * maxPossibleRampVy) / (2 * 38 * gravityMult) + 0.15;
+    const curEnergy = clampedY + (Math.max(0, safeVy) * Math.max(0, safeVy)) / (2 * 38 * gravityMult);
+    const prevGy = tracker.prevGroundY ?? 0;
+    const remRampH = Math.max(0, 5.0 - prevGy);
+    const sugarGainPossible =
+      remRampH > 0.05 &&
+      !prevElevatedFromLowVy &&
+      !prevElevatedFromSubSugarVy &&
+      (!prevElevatedFromFlat || (remRampH >= 1.4 && dxz !== null && dxz >= 14.5));
+    const rampMaxExitVy = Math.min(
+      maxPossibleRampVy,
+      sugarGainPossible ? maxPossibleRampVy : Math.max(1.5, tracker.prevVy ?? 0) + lipBoost
+    );
+    const enforceRampLaunchBounds = prevGy > 2.2 || clampedY > prevGy + 0.5 || safeVy > 8.0;
+    const prevLowRampLaunch =
+      prevGy <= 2.2 &&
+      !onGroundSurface &&
+      clampedY > effectiveGroundY + 0.4 &&
+      (clampedY > prevGy + 0.5 || safeVy > 8.0);
+    const validPrevOnRamp =
+      prevOnRampSurface &&
+      !(tracker.prevVy !== null && tracker.prevVy <= 2.0 && safeVy > 8.0) &&
+      !(prevGy > 2.2 && !prevElevatedEnteredFromBelow && safeVy > 5.0) &&
+      !(enforceRampLaunchBounds && curEnergy > maxRampEnergy) &&
+      !(enforceRampLaunchBounds && safeVy > (prevGy > 2.2 ? rampMaxExitVy : maxPossibleRampVy) + 0.25) &&
+      !(
+        prevLowRampLaunch &&
+        (nowMs < (tracker.flatSkipCooldownUntil || 0) ||
+          (prevGy <= 0.5 ? dxz === null || dxz < 12.0 : dxz === null || dxz < 7.0) ||
+          (tracker.prevVy !== null && tracker.prevVy < 5.0))
+      );
+    const prevGroundSurface = validPrevOnRamp || prevFlatGroundSurface;
+    const maxRampClimbReach = dxz !== null ? Math.min(5.0, prevGy + dxz * 0.36) : prevGy;
+    const baseY = validPrevOnRamp ? Math.max(tracker.prevY, maxRampClimbReach) : tracker.prevY;
+    const maxExitVy = prevGroundSurface
+      ? validPrevOnRamp && enforceRampLaunchBounds && tracker.prevVy !== null
+        ? prevGy > 2.2
+          ? rampMaxExitVy
+          : maxPossibleRampVy
+        : Math.min(35, Math.max(1.5, safeVy) + 38 * gravityMult * 0.35)
+      : Math.min(35, tracker.prevVy ?? 0);
+    const upwardHeightTol =
+      (prevFlatGroundSurface && safeVy > 1.5) || (validPrevOnRamp && enforceRampLaunchBounds) ? 0.1 : 0.5;
+    const rawUpwardEnergyViolation =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      (prevOnGroundSurface || prevGroundSurface || tracker.prevVy > 0) &&
+      clampedY > baseY + upwardHeightTol &&
+      (prevOnGroundSurface
+        ? true
+        : (Math.abs(safeVy) < 1.5 || tracker.prevY <= (tracker.prevGroundY ?? 0) + 0.4)) &&
+      maxExitVy * maxExitVy - Math.max(0, safeVy) * Math.max(0, safeVy) <
+        2 * 38 * gravityMult * (clampedY - baseY) * 0.90 - 1.5;
+    const upwardEnergyViolation = rawUpwardEnergyViolation && !flatRampSkipAllowed;
+    if (
+      trackAirborne &&
+      !upwardEnergyViolation &&
+      ((rawUpwardEnergyViolation && flatRampSkipAllowed && !onRampSurface) ||
+        (validPrevOnRamp && prevLowRampLaunch))
+    ) {
+      tracker.flatSkipCooldownUntil = nowMs + 1000;
+    }
+    const downwardApexDrop =
+      tracker.prevY !== null &&
+      tracker.prevVy !== null &&
+      tracker.prevVy <= 0 &&
+      clampedY < tracker.prevY - 1.0 &&
+      Math.abs(safeVy) < 1.5;
+    if (upwardEnergyViolation || downwardApexDrop) {
+      return latchHoverClamp();
+    }
+
+    let inBallisticApex = false;
+    if (Math.abs(safeVy) < 1.5) {
+      if (effBallistic && clampedY <= effectiveGroundY + 45.0) {
+        const apexStart = tracker.apexStartAt !== null ? tracker.apexStartAt : nowMs;
+        if (trackAirborne && tracker.apexStartAt === null) {
+          tracker.apexStartAt = apexStart;
+        }
+        if (nowMs - apexStart <= maxApexMs) {
+          inBallisticApex = true;
+        } else {
+          return latchHoverClamp();
+        }
+      } else {
+        return latchHoverClamp();
+      }
+    } else if (trackAirborne) {
+      tracker.apexStartAt = null;
+    }
+
+    const absDy = tracker.prevY !== null ? Math.abs(clampedY - tracker.prevY) : Infinity;
+    const avgVy =
+      tracker.prevVy !== null
+        ? (Math.abs(tracker.prevVy) + Math.abs(safeVy)) * 0.5
+        : Math.abs(safeVy);
+    const impliedDt = absDy / Math.max(1.0, avgVy);
+    const minExpectedDv = Math.max(0.015, Math.min(25.0, 38 * gravityMult * impliedDt * 0.4));
+    const notDecelerating = tracker.prevVy !== null && tracker.prevVy - safeVy < minExpectedDv;
+    const sameSign =
+      tracker.prevVy !== null &&
+      ((tracker.prevVy > 1.5 && safeVy > 1.5) || (tracker.prevVy < -1.5 && safeVy < -1.5));
+    const upperDt = sameSign
+      ? (absDy + 0.01) / Math.max(1.0, Math.min(Math.abs(tracker.prevVy), Math.abs(safeVy)))
+      : Infinity;
+    const dv = tracker.prevVy !== null ? tracker.prevVy - safeVy : 0;
+    const prevWasAirborne =
+      tracker.prevY !== null &&
+      tracker.prevGroundY !== null &&
+      tracker.prevY > tracker.prevGroundY + 0.4;
+    const energyViolation =
+      sameSign &&
+      prevWasAirborne &&
+      absDy >= 0.5 &&
+      (safeVy > 1.5
+        ? tracker.prevVy * tracker.prevVy - safeVy * safeVy <
+          2 * 38 * gravityMult * absDy * 0.90 - 1.5
+        : safeVy * safeVy - tracker.prevVy * tracker.prevVy <
+          2 * 38 * gravityMult * absDy * 0.80 - 2.0);
+    const implausiblyTinyStep =
+      sameSign &&
+      (upperDt < 0.0025 ||
+        dv > Math.max(0.12, 38 * gravityMult * upperDt * 2.5) ||
+        energyViolation ||
+        (absDy < 0.008 && Math.abs(safeVy) >= 2.8 && Math.abs(tracker.prevVy) >= 2.8 && clampedY < 44.9));
+    const rampTransition =
+      prevOnRampSurface &&
+      tracker.prevVy !== null &&
+      safeVy > tracker.prevVy &&
+      clampedY > tracker.prevY;
+    const isFlat =
+      !isGroundRebound &&
+      !inBallisticApex &&
+      !rampTransition &&
+      tracker.prevY !== null &&
+      ((absDy < 0.004 && Math.abs(dv) < 0.5) || notDecelerating || implausiblyTinyStep);
+    const nextFlat = trackAirborne ? (isFlat ? tracker.flatCount + 1 : 0) : tracker.flatCount;
+    if (trackAirborne) tracker.flatCount = nextFlat;
+    if ((clampedY > effectiveGroundY + 2.5 && airborneMs > maxAirborneMs) || nextFlat >= 2) {
+      return latchHoverClamp();
+    }
+
+    if (trackAirborne) {
+      tracker.prevY = clampedY;
+      tracker.prevVy = safeVy;
+      tracker.prevGroundY = effectiveGroundY;
+      tracker.prevX = safeX;
+      tracker.prevZ = safeZ;
+    }
+    return clampedY;
+  }
+
+  _isValidCloudNukeTarget(targetId, senderId) {
+    const tId = typeof targetId === 'string' ? targetId.trim() : '';
+    if (!tId || (senderId && tId === String(senderId))) return false;
+    if (this._isParticipantEliminated(tId)) return false;
+    if (this._isClientMatchActive()) {
+      if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+        const tPart = this._cloudHostRoom.match.participants?.get(tId);
+        return Boolean(tPart && tPart.alive !== false);
+      }
+      if (this._matchRoster?.size > 0) {
+        const tEntry = this._matchRoster.get(tId);
+        return Boolean(tEntry && tEntry.alive !== false);
+      }
+      if (Array.isArray(this.roomState?.players)) {
+        const rp = this.roomState.players.find((p) => p && p.id === tId);
+        return Boolean(rp && rp.alive !== false);
+      }
+      return false;
+    }
+    if (this.isHost && this._cloudHostRoom) {
+      return Boolean(this._cloudHostRoom.members?.has(tId));
+    }
+    if (Array.isArray(this.roomState?.players)) {
+      return this.roomState.players.some((p) => p && p.id === tId);
+    }
+    return false;
+  }
+
+  _isSenderAllowedAbility(playerId, abilityId, isLocalSender = false) {
+    if (playerId && this._isParticipantEliminated(playerId)) {
+      return false;
+    }
+    if (
+      abilityId !== 'cop_missile' &&
+      abilityId !== 'cop_siren_surge' &&
+      abilityId !== 'cop_surge'
+    ) {
+      return true;
+    }
+    const roomSettings = this._cloudHostRoom?.settings || this.roomState?.settings || {};
+    const rules = roomSettings.lobbyRules || {};
+    const hostId = this._cloudHostRoom?.hostId || this.roomState?.hostId || null;
+    const isSenderHost = Boolean(hostId && playerId === hostId) || (isLocalSender && this.isHost);
+
+    const matchPart = playerId ? this._cloudHostRoom?.match?.participants?.get(playerId) : null;
+    const matchRosterEntry = playerId ? this._matchRoster?.get(playerId) : null;
+    const memberProf = playerId ? this._cloudHostRoom?.members?.get(playerId)?.profile : null;
+    const rosterEntry = playerId ? this.roomState?.players?.find((p) => p.id === playerId) : null;
+    const snapLatest = playerId ? this.remoteSnapshots.get(playerId)?.latest : null;
+    const localProf = isLocalSender ? this._lastProfile : null;
+
+    if (this._isClientMatchActive()) {
+      if (this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+        if (!playerId || !this._cloudHostRoom.match.participants?.has(playerId)) return false;
+      } else if (this._matchRoster?.size > 0) {
+        if (!playerId || !this._matchRoster.has(playerId)) return false;
+      }
+    }
+
+    const knownProfile =
+      matchPart || matchRosterEntry || memberProf || rosterEntry || localProf || snapLatest;
+    if (!knownProfile) {
+      if (this.roomState || this._cloudHostRoom) return false;
+      return true;
+    }
+
+    const rawRole =
+      matchPart?.playerRole ||
+      matchRosterEntry?.playerRole ||
+      memberProf?.playerRole ||
+      rosterEntry?.playerRole ||
+      localProf?.playerRole ||
+      snapLatest?.playerRole ||
+      'runner';
+    const effectiveRole =
+      rules.allowPlayerCops === false && !isSenderHost
+        ? 'runner'
+        : rawRole === 'cop'
+          ? 'cop'
+          : 'runner';
+    const rawCopVeh =
+      matchPart?.copVehicleId ||
+      matchRosterEntry?.copVehicleId ||
+      memberProf?.copVehicleId ||
+      rosterEntry?.copVehicleId ||
+      localProf?.copVehicleId ||
+      snapLatest?.copVehicleId ||
+      'cop_heli';
+    const effectiveCopVeh = VALID_CLOUD_COP_IDS.has(rawCopVeh) ? rawCopVeh : 'cop_heli';
+
+    if (abilityId === 'cop_missile') {
+      return effectiveRole === 'cop' && (effectiveCopVeh === 'cop_heli' || effectiveCopVeh === 'cop_tank');
+    }
+    return effectiveRole === 'cop' && (effectiveCopVeh === 'cop_cruiser' || effectiveCopVeh === 'cop_swat');
+  }
+
   _computeCloudStandings(room, preferredWinnerTeam = null) {
     if (!room?.match) return [];
     const elapsedSec = Math.max(0, (Date.now() - room.match.liveStartAt) / 1000);
     const list = Array.from(room.match.participants.values()).map((p) => ({
       ...p,
-      survivalTime: Number((p.alive ? Math.max(p.survivalTime || 0, elapsedSec) : p.survivalTime || 0).toFixed(2)),
+      survivalTime: Number(
+        clampNum(p.alive ? Math.max(p.survivalTime || 0, elapsedSec) : p.survivalTime || 0, 0, 86400, 0).toFixed(2)
+      ),
     }));
     list.sort((a, b) => {
       if (preferredWinnerTeam) {
@@ -1489,9 +2666,9 @@ export class MultiplayerClient {
       playerRole: p.playerRole || 'runner',
       copVehicleId: p.copVehicleId || 'cop_heli',
       alive: p.alive,
-      survivalTime: p.survivalTime,
-      score: Math.round(p.score || 0),
-      copsWrecked: p.copsWrecked || 0,
+      survivalTime: Number(clampNum(p.survivalTime, 0, 86400, 0).toFixed(2)),
+      score: Math.round(clampNum(p.score, 0, 10000000, 0)),
+      copsWrecked: Math.round(clampNum(p.copsWrecked, 0, 100000, 0)),
       eliminatedReason: p.eliminatedReason,
       killerName: p.killerName,
       killerId: p.killerId || null,
@@ -1525,7 +2702,12 @@ export class MultiplayerClient {
       .reduce((mx, p) => Math.max(mx, p.survivalTime || 0), 0);
     const elapsed = Math.max(0, (Date.now() - room.match.liveStartAt) / 1000);
     for (const survivor of alive) {
-      survivor.survivalTime = Math.max(survivor.survivalTime || 0, elapsed, maxElim + 0.05);
+      survivor.survivalTime = clampNum(
+        Math.max(survivor.survivalTime || 0, elapsed, maxElim + 0.05),
+        0,
+        86400,
+        0
+      );
     }
 
     room.match.finished = true;
@@ -1572,11 +2754,17 @@ export class MultiplayerClient {
 
       case 'update_profile': {
         if (!this.roomCode) return;
+        const matchActive = this._isClientMatchActive();
+        const safePatch = isPlainObject(obj.profile) ? { ...obj.profile } : {};
+        if (matchActive) {
+          delete safePatch.playerRole;
+          delete safePatch.copVehicleId;
+        }
         if (this.isHost && this._cloudHostRoom) {
           const me = this._cloudHostRoom.members.get(this.playerId);
           if (me) {
             const prevAv = me.profile.avatarDataUrl;
-            me.profile = sanitizeCloudProfile({ ...me.profile, ...(obj.profile || {}) }, me.profile.name);
+            me.profile = sanitizeCloudProfile({ ...me.profile, ...safePatch }, me.profile.name);
             me.profile.avatarId = `net_${this.playerId}`;
             if (me.profile.avatarDataUrl && me.profile.avatarDataUrl !== prevAv) {
               this._cloudAvatarBook.set(this.playerId, me.profile.avatarDataUrl);
@@ -1594,7 +2782,7 @@ export class MultiplayerClient {
           this._publishCloud(this.roomCode, {
             env: 'c2h',
             from: this.playerId,
-            cmd: { type: 'update_profile', profile: obj.profile },
+            cmd: { type: 'update_profile', profile: safePatch },
           });
         }
         break;
@@ -1618,9 +2806,10 @@ export class MultiplayerClient {
 
       case 'update_room_settings': {
         if (this.isHost && this._cloudHostRoom) {
+          const rawPatch = isPlainObject(obj.settings) ? obj.settings : obj;
           this._cloudHostRoom.settings = sanitizeCloudRoomSettings(
             this._cloudHostRoom.settings,
-            obj.settings || obj
+            rawPatch
           );
           this._broadcastCloudFromHost(this._cloudHostRoom, {
             type: 'room_settings_updated',
@@ -1637,11 +2826,20 @@ export class MultiplayerClient {
         if (!this.isHost || !this._cloudHostRoom) return;
         const room = this._cloudHostRoom;
         if (room.match?.countdownTimer) clearTimeout(room.match.countdownTimer);
-        const seed = Number.isFinite(Number(obj.seed))
-          ? Math.floor(Math.abs(Number(obj.seed)))
-          : Math.floor(100000 + Math.random() * 899999);
-        room.settings = sanitizeCloudRoomSettings(room.settings, { worldSeed: seed });
+        const rawSeed =
+          obj.seed !== undefined && obj.seed !== null && obj.seed !== ''
+            ? Number(obj.seed)
+            : NaN;
+        const parsedSeed = Number.isFinite(rawSeed) ? Math.floor(Math.abs(rawSeed)) : 0;
+        const candidateSeed =
+          parsedSeed > 0
+            ? Math.min(2147483647, parsedSeed)
+            : Math.floor(100000 + Math.random() * 900000);
+        room.settings = sanitizeCloudRoomSettings(room.settings, { worldSeed: candidateSeed });
+        const seed = room.settings.worldSeed;
         room.state = 'countdown';
+        this._eliminatedIds.clear();
+        this._remoteAirborneState.clear();
 
         const participants = new Map();
         const serialized = this._serializeCloudRoom(room);
@@ -1666,10 +2864,12 @@ export class MultiplayerClient {
           });
         }
 
+        const countdownSec = 3;
         const now = Date.now();
+        const startAt = now + countdownSec * 1000;
         room.match = {
           seed,
-          liveStartAt: now + 3000,
+          liveStartAt: startAt,
           finished: false,
           isTeamVsMatch: initialRunners >= 1 && initialCops >= 1,
           participants,
@@ -1686,7 +2886,7 @@ export class MultiplayerClient {
                 players: serialized.players,
               });
             }
-          }, 3000),
+          }, countdownSec * 1000),
         };
 
         this._broadcastCloudFromHost(room, {
@@ -1694,7 +2894,9 @@ export class MultiplayerClient {
           code: room.code,
           roomCode: room.code,
           seed,
-          countdownSec: 3,
+          countdown: countdownSec,
+          countdownSec,
+          startAt,
           settings: room.settings,
           players: serialized.players,
         });
@@ -1703,38 +2905,181 @@ export class MultiplayerClient {
 
       case 'player_state': {
         if (!this.roomCode) return;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            if (!this._cloudHostRoom.match.participants?.has(this.playerId)) return;
+          } else if (this._matchRoster?.size > 0 && !this._matchRoster.has(this.playerId)) {
+            return;
+          }
+        }
+        const rawSt = isPlainObject(obj.state) ? obj.state : {};
+        const cleanOut = this._sanitizeRemotePlayerState(this.playerId, rawSt);
+        this._lastLocalPos = { x: cleanOut.x, z: cleanOut.z };
         if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
           const part = this._cloudHostRoom.match.participants.get(this.playerId);
           if (part && part.alive) {
-            part.survivalTime = Math.max(part.survivalTime, Number(obj.state?.survivalTime) || 0);
-            part.score = Number(obj.state?.score) || part.score;
-            part.copsWrecked = Number(obj.state?.copsWrecked) || part.copsWrecked;
+            const { maxAllowed } = this._getCloudMatchMaxSurvival(this._cloudHostRoom);
+            part.survivalTime = clampNum(
+              Math.max(part.survivalTime, cleanOut.survivalTime),
+              0,
+              maxAllowed,
+              0
+            );
+            part.score = cleanOut.score;
+            part.copsWrecked = cleanOut.copsWrecked;
           }
         }
         this._publishCloud(this.roomCode, {
           env: 'peer',
           from: this.playerId,
-          msg: { type: 'player_state', playerId: this.playerId, state: { ...obj.state, id: this.playerId } },
+          msg: { type: 'player_state', playerId: this.playerId, state: cleanOut },
         });
         break;
       }
 
       case 'ability_event': {
         if (!this.roomCode) return;
+        if (this._isParticipantEliminated(this.playerId)) return;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            const part = this._cloudHostRoom.match.participants?.get(this.playerId);
+            if (!part || part.alive === false) return;
+          } else if (this._matchRoster?.size > 0) {
+            const entry = this._matchRoster.get(this.playerId);
+            if (!entry || entry.alive === false) return;
+          }
+        }
+        const evPayload = sanitizeAbilityEventPayload(obj.event);
+        if (!evPayload) return;
+        const roomSettings = this.isHost ? this._cloudHostRoom?.settings : this.roomState?.settings;
+        if (!isAbilityEnabledForEvent(roomSettings, evPayload)) return;
+        const evId = evPayload.abilityId || evPayload.kind || evPayload.type;
+        if (evId === 'tactical_nuke') {
+          const tId = typeof evPayload.targetId === 'string' ? evPayload.targetId.trim() : '';
+          if (!this._isValidCloudNukeTarget(tId, this.playerId)) return;
+          const tPos = this._getSenderRefPos(tId, false);
+          this._recentNukeTargets?.set(this.playerId, { targetId: tId, x: tPos.x, z: tPos.z, at: Date.now() });
+        }
+        if (!this._isSenderAllowedAbility(this.playerId, evId, true)) return;
+        const rosterMe = this.roomState?.players?.find((p) => p.id === this.playerId);
+        if (evId === 'cop_missile') {
+          const matchPart = this._cloudHostRoom?.match?.participants?.get(this.playerId);
+          const matchRosterEntry = this._matchRoster.get(this.playerId);
+          const memberProf = this._cloudHostRoom?.members?.get(this.playerId)?.profile;
+          const copVeh =
+            matchPart?.copVehicleId ||
+            matchRosterEntry?.copVehicleId ||
+            memberProf?.copVehicleId ||
+            rosterMe?.copVehicleId ||
+            this._lastProfile?.copVehicleId;
+          if (copVeh === 'cop_tank' || copVeh === 'cop_heli') {
+            evPayload.sourceUnit = copVeh === 'cop_tank' ? 'tank' : 'heli';
+          }
+        }
+        const ownerName =
+          this._cloudHostRoom?.members?.get(this.playerId)?.profile?.name ||
+          rosterMe?.name ||
+          this._lastProfile?.name ||
+          'Player';
         this._publishCloud(this.roomCode, {
           env: 'peer',
           from: this.playerId,
-          msg: { type: 'ability_event', event: obj.event },
+          msg: {
+            type: 'ability_event',
+            playerId: this.playerId,
+            playerName: ownerName,
+            event: {
+              ...evPayload,
+              playerId: this.playerId,
+              ownerName,
+            },
+          },
         });
         break;
       }
 
       case 'pvp_bump': {
         if (!this.roomCode) return;
+        if (this._isParticipantEliminated(this.playerId)) return;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            const part = this._cloudHostRoom.match.participants?.get(this.playerId);
+            if (!part || part.alive === false) return;
+          } else if (this._matchRoster?.size > 0) {
+            const entry = this._matchRoster.get(this.playerId);
+            if (!entry || entry.alive === false) return;
+          }
+        }
+        const roomSettings = this.isHost ? this._cloudHostRoom?.settings : this.roomState?.settings;
+        if (roomSettings?.lobbyRules?.pvpEnabled === false) return;
+        const targetId = typeof obj.targetId === 'string' ? obj.targetId.trim().slice(0, 48) : '';
+        if (!targetId || targetId === String(this.playerId)) return;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            const tPart = this._cloudHostRoom.match.participants?.get(targetId);
+            if (!tPart || tPart.alive === false) return;
+          } else if (this._matchRoster?.size > 0) {
+            const tEntry = this._matchRoster.get(targetId);
+            if (!tEntry || tEntry.alive === false) return;
+          }
+        }
+        const cleanBump = clampPvpBumpPayload(obj);
+        if (!cleanBump) return;
+        const rosterMe = this.roomState?.players?.find((p) => p.id === this.playerId);
+        const fromName =
+          this._cloudHostRoom?.members?.get(this.playerId)?.profile?.name ||
+          rosterMe?.name ||
+          this._lastProfile?.name ||
+          obj.fromName ||
+          'Player';
         this._publishCloud(this.roomCode, {
           env: 'peer',
           from: this.playerId,
-          msg: obj,
+          msg: {
+            type: 'pvp_bump',
+            fromId: this.playerId,
+            fromName: String(fromName).slice(0, 22),
+            targetId,
+            ...cleanBump,
+          },
+        });
+        break;
+      }
+
+      case 'building_damage': {
+        if (!this.roomCode) return;
+        if (this._isParticipantEliminated(this.playerId)) return;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            const part = this._cloudHostRoom.match.participants?.get(this.playerId);
+            if (!part || part.alive === false) return;
+          } else if (this._matchRoster?.size > 0) {
+            const entry = this._matchRoster.get(this.playerId);
+            if (!entry || entry.alive === false) return;
+          }
+        }
+        const roomSettings = this.isHost
+          ? this._cloudHostRoom?.settings
+          : this.roomState?.settings;
+        if (roomSettings && !roomSettings.destructibleBuildingsEnabled) return;
+        const clean = sanitizeBuildingDamagePayload(obj);
+        if (!clean) return;
+        if (!this._isBuildingDamageAllowedInRange(this.playerId, clean, true)) return;
+        const rosterMe = this.roomState?.players?.find((p) => p.id === this.playerId);
+        const playerName =
+          this._cloudHostRoom?.members?.get(this.playerId)?.profile?.name ||
+          rosterMe?.name ||
+          this._lastProfile?.name ||
+          'Player';
+        this._publishCloud(this.roomCode, {
+          env: 'peer',
+          from: this.playerId,
+          msg: {
+            type: 'building_damage',
+            playerId: this.playerId,
+            playerName: String(playerName).slice(0, 22),
+            ...clean,
+          },
         });
         break;
       }
@@ -1792,6 +3137,16 @@ export class MultiplayerClient {
 
       case 'horn_event': {
         if (!this.roomCode) return;
+        if (this._isParticipantEliminated(this.playerId)) return;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            const part = this._cloudHostRoom.match.participants?.get(this.playerId);
+            if (!part || part.alive === false) return;
+          } else if (this._matchRoster?.size > 0) {
+            const entry = this._matchRoster.get(this.playerId);
+            if (!entry || entry.alive === false) return;
+          }
+        }
         const rosterMe = this.roomState?.players?.find((p) => p.id === this.playerId);
         const playerName =
           this._cloudHostRoom?.members?.get(this.playerId)?.profile?.name ||
@@ -1805,8 +3160,8 @@ export class MultiplayerClient {
             type: 'horn_event',
             playerId: this.playerId,
             playerName,
-            x: Number.isFinite(Number(obj.x)) ? Number(obj.x) : 0,
-            z: Number.isFinite(Number(obj.z)) ? Number(obj.z) : 0,
+            x: finiteOr(obj.x, 0),
+            z: finiteOr(obj.z, 0),
           },
         });
         break;
@@ -1841,12 +3196,30 @@ export class MultiplayerClient {
     if (!room?.match || room.match.finished) return;
     const part = room.match.participants.get(pid);
     if (!part || !part.alive) return;
+    const { elapsed, maxAllowed } = this._getCloudMatchMaxSurvival(room);
+    const reportedSurvival = clampNum(cmd.survivalTime, 0, maxAllowed, 0);
+    const finalSurvival = reportedSurvival > 0
+      ? reportedSurvival
+      : Math.min(maxAllowed, Math.max(part.survivalTime || 0, elapsed));
     part.alive = false;
-    part.survivalTime = Number((Number(cmd.survivalTime) || 0).toFixed(2));
-    part.score = Math.round(Number(cmd.score) || part.score || 0);
-    part.copsWrecked = Number(cmd.copsWrecked) || part.copsWrecked || 0;
-    part.eliminatedReason = cmd.isNuke ? 'nuked' : cmd.reason || 'busted';
-    part.killerName = cmd.killerName || null;
+    this._eliminatedIds.add(pid);
+    const hostSnap = this.remoteSnapshots.get(pid);
+    if (hostSnap?.latest) hostSnap.latest.alive = false;
+    part.survivalTime = Number(clampNum(finalSurvival, 0, maxAllowed, 0).toFixed(2));
+    part.score = Math.round(clampNum(cmd.score, 0, 10000000, part.score || 0));
+    part.copsWrecked = Math.round(clampNum(cmd.copsWrecked, 0, 100000, part.copsWrecked || 0));
+    const reason =
+      cmd.reason === 'nuked' || cmd.isNuke
+        ? 'nuked'
+        : cmd.reason === 'drowned' || cmd.reason === 'wrecked' || cmd.reason === 'busted'
+          ? cmd.reason
+          : 'busted';
+    const killerName =
+      typeof cmd.killerName === 'string' && cmd.killerName.trim()
+        ? cmd.killerName.trim().slice(0, 22)
+        : null;
+    part.eliminatedReason = reason;
+    part.killerName = killerName;
     part.killerId =
       typeof cmd.killerId === 'string' && cmd.killerId.trim()
         ? cmd.killerId.trim().slice(0, 48)
@@ -1888,6 +3261,9 @@ export class MultiplayerClient {
     if (room.match?.countdownTimer) clearTimeout(room.match.countdownTimer);
     room.match = null;
     room.state = 'lobby';
+    this._matchRoster.clear();
+    this._eliminatedIds.clear();
+    this._remoteAirborneState.clear();
     this._broadcastCloudFromHost(room, { type: 'return_to_lobby', code: room.code, roomCode: room.code });
     this._broadcastCloudFromHost(room, this._serializeCloudRoom(room));
   }
@@ -1897,24 +3273,69 @@ export class MultiplayerClient {
 
     // 1. Direct 1-hop peer packets (20Hz position, Mario Kart abilities, PvP slams, Horns)
     if (packet.env === 'peer') {
-      if (!packet.from || packet.from === this.playerId) return;
-      if (packet.msg?.type === 'sound_sync' || packet.msg?.type === 'sound_sync_clear') return;
-      if (this.isHost && this._cloudHostRoom?.match && packet.msg?.type === 'player_state') {
-        const part = this._cloudHostRoom.match.participants.get(packet.from);
-        if (part && part.alive) {
-          part.survivalTime = Math.max(part.survivalTime, Number(packet.msg.state?.survivalTime) || 0);
-          part.score = Number(packet.msg.state?.score) || part.score;
-          part.copsWrecked = Number(packet.msg.state?.copsWrecked) || part.copsWrecked;
+      if (typeof packet.from !== 'string' || packet.from.trim().length === 0 || packet.from === this.playerId) return;
+      if (!isPlainObject(packet.msg) || typeof packet.msg.type !== 'string') return;
+      if (!CLOUD_PEER_ALLOWED_TYPES.has(packet.msg.type)) return;
+      const hostMatchActive =
+        this.isHost && this._cloudHostRoom ? this._isCloudHostMatchActive(this._cloudHostRoom) : false;
+      const isKnownMember =
+        this.isHost && this._cloudHostRoom
+          ? this._cloudHostRoom.members.has(packet.from) &&
+            (!hostMatchActive || Boolean(this._cloudHostRoom.match?.participants?.has(packet.from)))
+          : Boolean(this.roomState?.players?.some((p) => p && p.id === packet.from)) &&
+            (!this._isClientMatchActive() ||
+              this._matchRoster.size === 0 ||
+              this._matchRoster.has(packet.from));
+      if (!isKnownMember) return;
+
+      const peerMsg = { ...packet.msg };
+      if (peerMsg.type === 'player_state') {
+        peerMsg.playerId = packet.from;
+        if (isPlainObject(peerMsg.state)) {
+          peerMsg.state = { ...peerMsg.state, id: packet.from, playerId: packet.from };
         }
+        if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+          const part = this._cloudHostRoom.match.participants.get(packet.from);
+          if (part && part.alive) {
+            const { maxAllowed } = this._getCloudMatchMaxSurvival(this._cloudHostRoom);
+            part.survivalTime = clampNum(
+              Math.max(part.survivalTime, clampNum(peerMsg.state?.survivalTime, 0, maxAllowed, 0)),
+              0,
+              maxAllowed,
+              0
+            );
+            part.score = Math.round(clampNum(peerMsg.state?.score, 0, 10000000, part.score));
+            part.copsWrecked = Math.round(clampNum(peerMsg.state?.copsWrecked, 0, 100000, part.copsWrecked));
+          }
+        }
+      } else if (peerMsg.type === 'ability_event') {
+        if (this._isParticipantEliminated(packet.from)) return;
+        peerMsg.playerId = packet.from;
+        if (isPlainObject(peerMsg.event)) {
+          peerMsg.event = { ...peerMsg.event, playerId: packet.from };
+        }
+      } else if (peerMsg.type === 'pvp_bump') {
+        if (this._isParticipantEliminated(packet.from)) return;
+        peerMsg.fromId = packet.from;
+        peerMsg.playerId = packet.from;
+      } else if (peerMsg.type === 'building_damage') {
+        if (this._isParticipantEliminated(packet.from)) return;
+        peerMsg.playerId = packet.from;
+      } else if (peerMsg.type === 'horn_event') {
+        if (this._isParticipantEliminated(packet.from)) return;
+        peerMsg.playerId = packet.from;
       }
-      this._handleServerMessage(packet.msg);
+
+      this._handleServerMessage(peerMsg);
       return;
     }
 
     // 2. Host-to-Client room broadcasts
     if (packet.env === 'h2c') {
       if (this.isHost) return; // Host already applied locally
-      if (packet.msg?.type === 'host_ready') {
+      if (typeof packet.from !== 'string' || packet.from.trim().length === 0) return;
+      if (!isPlainObject(packet.msg)) return;
+      if (packet.msg.type === 'host_ready') {
         if (!this.roomCode && this._pendingJoinCode && this._pendingJoinProfile) {
           this._publishCloud(this._pendingJoinCode, {
             env: 'c2h',
@@ -1925,14 +3346,31 @@ export class MultiplayerClient {
         return;
       }
       if (packet.targetId && packet.targetId !== this.playerId) return;
-      if (packet.from && this.roomState?.hostId && packet.from !== this.roomState.hostId) return;
+      if (this.roomState?.hostId && packet.from !== this.roomState.hostId) return;
       if (
-        (packet.msg?.type === 'sound_sync' || packet.msg?.type === 'sound_sync_clear') &&
+        packet.msg.type === 'room_joined' &&
+        (!isPlainObject(packet.msg.room) ||
+          typeof packet.msg.room.hostId !== 'string' ||
+          !packet.msg.room.hostId ||
+          packet.from !== packet.msg.room.hostId)
+      ) {
+        return;
+      }
+      if (
+        !this.roomState?.hostId &&
+        packet.msg.type !== 'room_joined' &&
+        packet.msg.type !== 'avatar_sync' &&
+        packet.msg.type !== 'error'
+      ) {
+        return;
+      }
+      if (
+        (packet.msg.type === 'sound_sync' || packet.msg.type === 'sound_sync_clear') &&
         !(this.roomState?.hostId && packet.from === this.roomState.hostId)
       ) {
         return;
       }
-      if (packet.msg?.type === 'room_joined') {
+      if (packet.msg.type === 'room_joined') {
         this._joinAttemptGen++;
         this._clearJoinTimers();
         this._pendingJoinCode = null;
@@ -1941,7 +3379,7 @@ export class MultiplayerClient {
         this._installLifecycleHeal();
       }
       this._handleServerMessage(packet.msg);
-      if (packet.msg?.type === 'room_joined' && this._pendingJoinAvatar) {
+      if (packet.msg.type === 'room_joined' && this._pendingJoinAvatar) {
         const av = this._pendingJoinAvatar;
         this._pendingJoinAvatar = null;
         this.updateProfile({ avatarDataUrl: av });
@@ -1954,13 +3392,25 @@ export class MultiplayerClient {
       const room = this._cloudHostRoom;
       const fromId = packet.from;
       const cmd = packet.cmd;
-      if (!fromId || !cmd) return;
+      if (typeof fromId !== 'string' || fromId.trim().length === 0 || !isPlainObject(cmd)) return;
 
       if (cmd.type === 'join_room') {
         if (room.members.size >= 16 && !room.members.has(fromId)) {
           this._broadcastCloudFromHost(
             room,
             { type: 'error', code: 'ROOM_FULL', message: 'Party room is full (max 16 players).' },
+            fromId
+          );
+          return;
+        }
+        if (this._isCloudHostMatchActive(room) && !room.match?.participants?.has(fromId)) {
+          this._broadcastCloudFromHost(
+            room,
+            {
+              type: 'error',
+              code: 'MATCH_IN_PROGRESS',
+              message: 'Match already in progress in this party room.',
+            },
             fromId
           );
           return;
@@ -2029,8 +3479,14 @@ export class MultiplayerClient {
       } else if (cmd.type === 'update_profile') {
         const m = room.members.get(fromId);
         if (m) {
+          const matchActive = this._isCloudHostMatchActive(room);
+          const rawPatch = isPlainObject(cmd.profile) ? { ...cmd.profile } : {};
+          if (matchActive) {
+            delete rawPatch.playerRole;
+            delete rawPatch.copVehicleId;
+          }
           const prevAv = m.profile.avatarDataUrl;
-          m.profile = sanitizeCloudProfile({ ...m.profile, ...(cmd.profile || {}) }, m.profile.name);
+          m.profile = sanitizeCloudProfile({ ...m.profile, ...rawPatch }, m.profile.name);
           m.profile.avatarId = `net_${fromId}`;
           if (m.profile.avatarDataUrl && m.profile.avatarDataUrl !== prevAv) {
             this._cloudAvatarBook.set(fromId, m.profile.avatarDataUrl);
@@ -2082,7 +3538,12 @@ export class MultiplayerClient {
         this.roomCode = null;
         this.roomState = null;
         this.isHost = false;
+        this._matchLiveStartAt = 0;
         this.remoteSnapshots.clear();
+        this._matchRoster.clear();
+        this._eliminatedIds.clear();
+        this._remoteAirborneState.clear();
+        this._recentNukeTargets?.clear();
         this._emit('kicked', msg);
         break;
       }
@@ -2092,7 +3553,17 @@ export class MultiplayerClient {
         this._lastCloudCode = this.roomCode;
         this.playerId = msg.playerId || this.playerId;
         this.isHost = Boolean(msg.isHost);
+        this._matchLiveStartAt = 0;
+        this._matchRoster.clear();
+        this._eliminatedIds.clear();
+        this._remoteAirborneState.clear();
+        this._recentNukeTargets?.clear();
         if (msg.room) {
+          if (isPlainObject(msg.room.settings)) {
+            msg.room.settings = sanitizeCloudRoomSettings(createDefaultRoomSettings(), msg.room.settings);
+          } else if (!msg.room.settings) {
+            msg.room.settings = createDefaultRoomSettings();
+          }
           if (msg.room.players) {
             msg.room.players = this._hydrateCloudAvatars(msg.room.players, msg.room.settings);
           }
@@ -2104,8 +3575,27 @@ export class MultiplayerClient {
 
       case 'room_state': {
         this.roomCode = msg.code || msg.roomCode || this.roomCode;
+        if (isPlainObject(msg.settings)) {
+          const baseSettings = isPlainObject(this.roomState?.settings)
+            ? this.roomState.settings
+            : createDefaultRoomSettings();
+          msg.settings = sanitizeCloudRoomSettings(baseSettings, msg.settings);
+        } else if (isPlainObject(this.roomState?.settings)) {
+          msg.settings = this.roomState.settings;
+        }
+        if (msg.state === 'lobby' || msg.state === 'results') {
+          this._matchRoster.clear();
+          if (msg.state === 'lobby') this._eliminatedIds.clear();
+          this._remoteAirborneState.clear();
+        }
         if (msg.players) {
           msg.players = this._hydrateCloudAvatars(msg.players, msg.settings);
+          if (this._matchRoster.size > 0 && (msg.state === 'countdown' || msg.state === 'playing')) {
+            msg.players = msg.players.map((p) => {
+              const locked = p?.id ? this._matchRoster.get(p.id) : null;
+              return locked ? { ...p, playerRole: locked.playerRole, copVehicleId: locked.copVehicleId } : p;
+            });
+          }
         }
         this.roomState = msg;
         this.isHost = Boolean(this.playerId && msg.hostId === this.playerId);
@@ -2120,10 +3610,23 @@ export class MultiplayerClient {
       }
 
       case 'match_countdown': {
+        this._matchLiveStartAt = 0;
         this.remoteSnapshots.clear();
+        this._eliminatedIds.clear();
+        this._remoteAirborneState.clear();
+        if (isPlainObject(msg.settings)) {
+          const baseSettings = isPlainObject(this.roomState?.settings)
+            ? this.roomState.settings
+            : createDefaultRoomSettings();
+          msg.settings = sanitizeCloudRoomSettings(baseSettings, msg.settings);
+          if (this.roomState) this.roomState.settings = msg.settings;
+        }
         if (msg.players) {
           msg.players = this._hydrateCloudAvatars(msg.players, msg.settings);
+          this._captureMatchRoster(msg.players);
+          if (this.roomState) this.roomState.players = msg.players;
         }
+        if (this.roomState) this.roomState.state = 'countdown';
         this._emit('match_countdown', msg);
         break;
       }
@@ -2135,12 +3638,30 @@ export class MultiplayerClient {
       }
 
       case 'room_settings_updated': {
-        if (this.roomState) this.roomState.settings = msg.settings;
+        if (isPlainObject(msg.settings)) {
+          const baseSettings = isPlainObject(this.roomState?.settings)
+            ? this.roomState.settings
+            : createDefaultRoomSettings();
+          msg.settings = sanitizeCloudRoomSettings(baseSettings, msg.settings);
+        }
+        if (this.roomState && msg.settings) this.roomState.settings = msg.settings;
         this._emit('room_settings_updated', msg);
         break;
       }
 
       case 'match_start': {
+        this._matchLiveStartAt = Date.now();
+        if (isPlainObject(msg.settings)) {
+          const baseSettings = isPlainObject(this.roomState?.settings)
+            ? this.roomState.settings
+            : createDefaultRoomSettings();
+          msg.settings = sanitizeCloudRoomSettings(baseSettings, msg.settings);
+          if (this.roomState) this.roomState.settings = msg.settings;
+        }
+        if (Array.isArray(msg.players) && this._matchRoster.size === 0) {
+          this._captureMatchRoster(msg.players);
+        }
+        if (this.roomState) this.roomState.state = 'playing';
         this._emit('match_start', msg);
         break;
       }
@@ -2148,19 +3669,107 @@ export class MultiplayerClient {
       case 'player_state': {
         const st = msg.state;
         const pid = msg.playerId || st?.id;
-        if (!st || !pid || pid === this.playerId) break;
-        this._recordRemoteSnapshot(pid, st);
-        this._emit('player_state', st);
+        if (!isPlainObject(st) || !pid || pid === this.playerId) break;
+        const cleanSt = this._sanitizeRemotePlayerState(pid, st);
+        this._recordRemoteSnapshot(pid, cleanSt, { alreadySanitized: true });
+        this._emit('player_state', cleanSt);
         break;
       }
 
       case 'ability_event': {
-        this._emit('ability_event', msg.event || msg);
+        const rawEv = isPlainObject(msg.event) ? msg.event : isPlainObject(msg) ? msg : null;
+        if (!rawEv) break;
+        const evPid =
+          typeof rawEv.playerId === 'string' && rawEv.playerId
+            ? rawEv.playerId
+            : typeof msg.playerId === 'string' && msg.playerId
+              ? msg.playerId
+              : null;
+        if (evPid && evPid === this.playerId) break;
+        const cleanEv = sanitizeAbilityEventPayload(rawEv);
+        if (!cleanEv) break;
+        const roomSettings = this._cloudHostRoom?.settings || this.roomState?.settings;
+        if (!isAbilityEnabledForEvent(roomSettings, cleanEv)) break;
+        const evId = cleanEv.abilityId || cleanEv.kind || cleanEv.type;
+        if (evId === 'tactical_nuke') {
+          const tId = typeof cleanEv.targetId === 'string' ? cleanEv.targetId.trim() : '';
+          if (!this._isValidCloudNukeTarget(tId, evPid)) break;
+          if (evPid) {
+            const tPos = this._getSenderRefPos(tId, false);
+            this._recentNukeTargets?.set(evPid, { targetId: tId, x: tPos.x, z: tPos.z, at: Date.now() });
+          }
+        }
+        if (!this._isSenderAllowedAbility(evPid, evId, false)) break;
+        if (evPid && this._isSpatialAbilityTeleported(evPid, evId, cleanEv)) break;
+        if (evId === 'cop_missile' && evPid) {
+          const matchPart = this._cloudHostRoom?.match?.participants?.get(evPid);
+          const matchRosterEntry = this._matchRoster.get(evPid);
+          const memberProf = this._cloudHostRoom?.members?.get(evPid)?.profile;
+          const rosterEntry = this.roomState?.players?.find((p) => p.id === evPid);
+          const copVeh =
+            matchPart?.copVehicleId ||
+            matchRosterEntry?.copVehicleId ||
+            memberProf?.copVehicleId ||
+            rosterEntry?.copVehicleId;
+          if (copVeh === 'cop_tank' || copVeh === 'cop_heli') {
+            cleanEv.sourceUnit = copVeh === 'cop_tank' ? 'tank' : 'heli';
+          }
+        }
+        if (evPid) cleanEv.playerId = evPid;
+        const cleanOwner =
+          typeof rawEv.ownerName === 'string' && rawEv.ownerName.trim()
+            ? rawEv.ownerName.slice(0, 22)
+            : typeof msg.playerName === 'string' && msg.playerName.trim()
+              ? msg.playerName.slice(0, 22)
+              : cleanEv.ownerName;
+        if (cleanOwner) cleanEv.ownerName = cleanOwner;
+        this._emit('ability_event', cleanEv);
         break;
       }
 
       case 'pvp_bump': {
-        this._emit('pvp_bump', msg);
+        if (msg.fromId && msg.fromId === this.playerId) break;
+        if (msg.fromId && this._isParticipantEliminated(msg.fromId)) break;
+        const roomSettings = this._cloudHostRoom?.settings || this.roomState?.settings;
+        if (roomSettings?.lobbyRules?.pvpEnabled === false) break;
+        const fromId = typeof msg.fromId === 'string' ? msg.fromId.slice(0, 48) : '';
+        const targetId = typeof msg.targetId === 'string' ? msg.targetId.trim().slice(0, 48) : '';
+        if (!targetId || (fromId && targetId === fromId)) break;
+        if (this._isClientMatchActive()) {
+          if (this.isHost && this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished) {
+            const tPart = this._cloudHostRoom.match.participants?.get(targetId);
+            if (!tPart || tPart.alive === false) break;
+          } else if (this._matchRoster?.size > 0) {
+            const tEntry = this._matchRoster.get(targetId);
+            if (!tEntry || tEntry.alive === false) break;
+          }
+        }
+        const cleanBump = clampPvpBumpPayload(msg);
+        if (!cleanBump) break;
+        this._emit('pvp_bump', {
+          ...msg,
+          fromId: typeof msg.fromId === 'string' ? msg.fromId.slice(0, 48) : msg.fromId,
+          targetId,
+          ...cleanBump,
+        });
+        break;
+      }
+
+      case 'building_damage': {
+        if (msg.playerId && msg.playerId === this.playerId) break;
+        if (msg.playerId && this._isParticipantEliminated(msg.playerId)) break;
+        const roomSettings = this._cloudHostRoom?.settings || this.roomState?.settings;
+        if (roomSettings && !roomSettings.destructibleBuildingsEnabled) break;
+        const clean = sanitizeBuildingDamagePayload(msg);
+        if (!clean) break;
+        const senderPid = typeof msg.playerId === 'string' ? msg.playerId.slice(0, 64) : null;
+        if (!this._isBuildingDamageAllowedInRange(senderPid, clean, false)) break;
+        this._emit('building_damage', {
+          type: 'building_damage',
+          playerId: typeof msg.playerId === 'string' ? msg.playerId.slice(0, 64) : null,
+          playerName: typeof msg.playerName === 'string' ? msg.playerName.slice(0, 24) : null,
+          ...clean,
+        });
         break;
       }
 
@@ -2192,16 +3801,22 @@ export class MultiplayerClient {
 
       case 'horn_event': {
         if (msg.playerId && msg.playerId === this.playerId) break;
+        if (msg.playerId && this._isParticipantEliminated(msg.playerId)) break;
         this._emit('horn_event', {
           playerId: msg.playerId || null,
           playerName: typeof msg.playerName === 'string' ? msg.playerName.slice(0, 24) : 'Player',
-          x: Number.isFinite(Number(msg.x)) ? Number(msg.x) : 0,
-          z: Number.isFinite(Number(msg.z)) ? Number(msg.z) : 0,
+          x: finiteOr(msg.x, 0),
+          z: finiteOr(msg.z, 0),
         });
         break;
       }
 
       case 'player_eliminated': {
+        if (msg.playerId) {
+          this._eliminatedIds.add(msg.playerId);
+          const rosterEntry = this._matchRoster.get(msg.playerId);
+          if (rosterEntry) rosterEntry.alive = false;
+        }
         const entry = this.remoteSnapshots.get(msg.playerId);
         if (entry?.latest) entry.latest.alive = false;
         this._emit('player_eliminated', msg);
@@ -2209,17 +3824,36 @@ export class MultiplayerClient {
       }
 
       case 'match_results': {
+        this._matchLiveStartAt = 0;
+        this._matchRoster.clear();
+        this._remoteAirborneState.clear();
+        if (this.roomState) this.roomState.state = 'results';
         this._emit('match_results', msg);
         break;
       }
 
       case 'return_to_lobby': {
+        this._matchLiveStartAt = 0;
         this.remoteSnapshots.clear();
+        this._matchRoster.clear();
+        this._eliminatedIds.clear();
+        this._remoteAirborneState.clear();
+        if (this.roomState) this.roomState.state = 'lobby';
         this._emit('return_to_lobby', msg);
         break;
       }
 
       case 'error': {
+        if (
+          this._pendingJoinCode &&
+          (msg.code === 'MATCH_IN_PROGRESS' || msg.code === 'ROOM_FULL')
+        ) {
+          this._joinAttemptGen++;
+          this._pendingJoinCode = null;
+          this._pendingJoinProfile = null;
+          this._pendingJoinAvatar = null;
+          this._clearJoinTimers();
+        }
         this._emit('error', msg);
         break;
       }
@@ -2230,22 +3864,167 @@ export class MultiplayerClient {
     }
   }
 
-  _recordRemoteSnapshot(playerId, state) {
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  _sanitizeRemotePlayerState(playerId, rawState = {}, opts = {}) {
+    const state = isPlainObject(rawState) ? rawState : {};
+    const matchPart =
+      this._cloudHostRoom?.match && !this._cloudHostRoom.match.finished
+        ? this._cloudHostRoom.match.participants?.get(playerId) || null
+        : null;
+    const matchRosterEntry = this._matchRoster?.get(playerId) || null;
+    const memberProf = this._cloudHostRoom?.members?.get(playerId)?.profile || null;
     const rosterEntry = this.roomState?.players?.find((p) => p.id === playerId) || null;
-    let bucket = this.remoteSnapshots.get(playerId);
-    const enriched = {
-      ...state,
+    const prev = this.remoteSnapshots.get(playerId)?.latest || null;
+    const rules = (this._cloudHostRoom?.settings || this.roomState?.settings)?.lobbyRules || {};
+    const hostId = this._cloudHostRoom?.hostId || this.roomState?.hostId || null;
+    const isSenderHost = Boolean(hostId && playerId === hostId);
+    const matchActive = this._isClientMatchActive();
+
+    const authoritativeRole =
+      matchPart?.playerRole ||
+      matchRosterEntry?.playerRole ||
+      rosterEntry?.playerRole ||
+      memberProf?.playerRole ||
+      null;
+    const rawRole = matchActive
+      ? (authoritativeRole || prev?.playerRole || 'runner')
+      : (authoritativeRole || state.playerRole || prev?.playerRole || 'runner');
+    const effectiveRole =
+      rules.allowPlayerCops === false && !isSenderHost
+        ? 'runner'
+        : rawRole === 'cop'
+          ? 'cop'
+          : 'runner';
+
+    const authoritativeCopVeh =
+      matchPart?.copVehicleId ||
+      matchRosterEntry?.copVehicleId ||
+      rosterEntry?.copVehicleId ||
+      memberProf?.copVehicleId ||
+      null;
+    const rawCopVeh = matchActive
+      ? (authoritativeCopVeh || prev?.copVehicleId || 'cop_heli')
+      : (authoritativeCopVeh || state.copVehicleId || prev?.copVehicleId || 'cop_heli');
+    const effectiveCopVeh = VALID_CLOUD_COP_IDS.has(rawCopVeh)
+      ? rawCopVeh
+      : VALID_CLOUD_COP_IDS.has(authoritativeCopVeh)
+        ? authoritativeCopVeh
+        : 'cop_heli';
+
+    const rawMode = state.characterMode;
+    const validRawMode =
+      rawMode === 'car_driver' || rawMode === 'photo_car' || rawMode === 'runner'
+        ? rawMode
+        : prev?.characterMode || rosterEntry?.characterMode || 'car_driver';
+    const effectiveMode =
+      effectiveRole === 'cop'
+        ? 'car_driver'
+        : rules.allowModeChoice === false
+          ? rules.universalCharacterMode || 'car_driver'
+          : validRawMode;
+
+    const rawVeh = state.vehicleId;
+    const validRawVeh =
+      typeof rawVeh === 'string' && VALID_CLOUD_RACER_IDS.has(rawVeh)
+        ? rawVeh
+        : prev?.vehicleId && VALID_CLOUD_RACER_IDS.has(prev.vehicleId)
+          ? prev.vehicleId
+          : rosterEntry?.vehicleId && VALID_CLOUD_RACER_IDS.has(rosterEntry.vehicleId)
+            ? rosterEntry.vehicleId
+            : 'sedan';
+    const effectiveVeh =
+      rules.allowCarChoice === false ? rules.universalVehicleId || 'sedan' : validRawVeh;
+
+    const allowPhoto = rules.allowCustomPhotos !== false;
+    const effectiveAvatarId = allowPhoto
+      ? typeof state.avatarId === 'string' && state.avatarId
+        ? state.avatarId.slice(0, 48)
+        : prev?.avatarId || rosterEntry?.avatarId || `net_${playerId}`
+      : 'default_hero';
+
+    const safeAngle = clampNum(state.angle, -1000, 1000, 0);
+    const safeTurretAngle = clampNum(state.turretAngle, -1000, 1000, safeAngle);
+    const safeMaxHp = clampNum(state.maxHp, 1, 5000, 100);
+    const safeHp = clampNum(state.hp, 0, safeMaxHp, safeMaxHp);
+    const rawName =
+      typeof state.name === 'string' && state.name.trim()
+        ? state.name.trim().slice(0, 22)
+        : prev?.name || rosterEntry?.name || 'Player';
+
+    const isFlying = effectiveRole === 'cop' && effectiveCopVeh === 'cop_heli';
+    const safeGroundY = isFlying
+      ? clampNum(state.groundY, -20, 45, 0)
+      : clampNum(state.groundY, -5, 5.05, 0);
+    const safeVy = clampNum(state.vy, -400, 400, 0);
+    const rawY = clampNum(state.y, -200, 1000, 0);
+    const safeY = isFlying
+      ? rawY
+      : this._resolveNonFlyingY(
+          playerId,
+          rawY,
+          safeVy,
+          safeGroundY,
+          Boolean(state.flying),
+          opts.trackAirborne !== false,
+          state.x,
+          state.z,
+          effectiveRole !== 'cop' && effectiveMode === 'runner'
+        );
+    let maxAllowedSurvival = 0;
+    if (this.isHost && this._cloudHostRoom?.match) {
+      maxAllowedSurvival = this._getCloudMatchMaxSurvival(this._cloudHostRoom).maxAllowed;
+    } else if (this._matchLiveStartAt > 0) {
+      maxAllowedSurvival = Math.min(86400, Math.max(0, (Date.now() - this._matchLiveStartAt) / 1000) + 2.0);
+    }
+
+    return {
       id: playerId,
-      name: state.name || bucket?.latest?.name || rosterEntry?.name || 'Player',
-      playerRole: state.playerRole || bucket?.latest?.playerRole || rosterEntry?.playerRole || 'runner',
-      copVehicleId: state.copVehicleId || bucket?.latest?.copVehicleId || rosterEntry?.copVehicleId || 'cop_heli',
-      avatarId: state.avatarId || bucket?.latest?.avatarId || rosterEntry?.avatarId || `net_${playerId}`,
-      primaryColor: state.primaryColor || bucket?.latest?.primaryColor || rosterEntry?.primaryColor,
-      accentColor: state.accentColor || bucket?.latest?.accentColor || rosterEntry?.accentColor,
-      vehicleId: state.vehicleId || bucket?.latest?.vehicleId || rosterEntry?.vehicleId,
-      characterMode: state.characterMode || bucket?.latest?.characterMode || rosterEntry?.characterMode,
+      playerId,
+      name: rawName,
+      playerRole: effectiveRole,
+      copVehicleId: effectiveCopVeh,
+      flying: isFlying,
+      groundY: safeGroundY,
+      turretAngle: safeTurretAngle,
+      copMissileCooldown: clampNum(state.copMissileCooldown, 0, 60, 0),
+      characterMode: effectiveMode,
+      vehicleId: effectiveVeh,
+      primaryColor:
+        typeof state.primaryColor === 'string'
+          ? state.primaryColor.slice(0, 16)
+          : prev?.primaryColor || rosterEntry?.primaryColor,
+      accentColor:
+        typeof state.accentColor === 'string'
+          ? state.accentColor.slice(0, 16)
+          : prev?.accentColor || rosterEntry?.accentColor,
+      avatarId: effectiveAvatarId,
+      x: clampNum(state.x, -5000, 5000, 0),
+      y: safeY,
+      z: clampNum(state.z, -5000, 5000, 0),
+      vx: clampNum(state.vx, -400, 400, 0),
+      vy: safeVy,
+      vz: clampNum(state.vz, -400, 400, 0),
+      angle: safeAngle,
+      speed: clampNum(state.speed, -400, 400, 0),
+      drifting: Boolean(state.drifting),
+      scale: clampNum(state.scale, 0.25, 10, 1.0),
+      hp: safeHp,
+      maxHp: safeMaxHp,
+      alive: this._isParticipantEliminated(playerId) ? false : state.alive !== false,
+      survivalTime: clampNum(state.survivalTime, 0, maxAllowedSurvival, 0),
+      stars: clampNum(state.stars, 0, 5, 1),
+      score: clampNum(state.score, 0, 10000000, 0),
+      copsWrecked: clampNum(state.copsWrecked, 0, 100000, 0),
+      activeBuffs: sanitizeActiveBuffs(state.activeBuffs),
+      sentAt: finiteOr(state.sentAt, Date.now()),
     };
+  }
+
+  _recordRemoteSnapshot(playerId, state, opts = {}) {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let bucket = this.remoteSnapshots.get(playerId);
+    const enriched = opts.alreadySanitized
+      ? state
+      : this._sanitizeRemotePlayerState(playerId, state, { trackAirborne: false });
     if (!bucket) {
       bucket = { history: [], latest: enriched };
       this.remoteSnapshots.set(playerId, bucket);
@@ -2335,7 +4114,7 @@ export class MultiplayerClient {
         code,
         hostId: this.playerId,
         state: 'lobby',
-        settings: sanitizeCloudRoomSettings(defaultCloudRoomSettings(), settings),
+        settings: sanitizeCloudRoomSettings(createDefaultRoomSettings(), settings),
         members: new Map([[this.playerId, { id: this.playerId, profile: cleanProfile }]]),
         hostSounds: new Map(), // slot -> { slot, dataUrl, label }
         match: null,
@@ -2476,11 +4255,18 @@ export class MultiplayerClient {
     this.roomCode = null;
     this.roomState = null;
     this.remoteSnapshots.clear();
+    this._matchRoster.clear();
+    this._remoteAirborneState.clear();
     this._sendRaw({ type: 'leave_room' });
   }
 
   updateProfile(profile = {}) {
-    this._lastProfile = { ...(this._lastProfile || {}), ...profile };
+    const patch = isPlainObject(profile) ? { ...profile } : {};
+    if (this._isClientMatchActive()) {
+      delete patch.playerRole;
+      delete patch.copVehicleId;
+    }
+    this._lastProfile = { ...(this._lastProfile || {}), ...patch };
     this._sendRaw({ type: 'update_profile', profile: this._lastProfile });
   }
 
@@ -2511,46 +4297,65 @@ export class MultiplayerClient {
     if (!force && now - this._lastStateSentAt < minIntervalMs) return;
     this._lastStateSentAt = now;
 
+    const safeAngle = finiteOr(player.angle, 0);
+    const safeTurret = finiteOr(player.turretAngle, safeAngle);
+    const safeScale = clampNum(player.scale, 0.25, 10, 1);
+    const safeMaxHp = Math.round(clampNum(player.maxHp, 1, 5000, 100));
+    const safeHp = Math.round(clampNum(player.hp, 0, safeMaxHp, safeMaxHp));
+    const rawCopVeh = player.copVehicleId || this._lastProfile?.copVehicleId || 'cop_heli';
+    const rawVeh = player.vehicleId ?? this._lastProfile?.vehicleId;
+
     this._sendRaw({
       type: 'player_state',
       state: {
         name: String(player.name || this._lastProfile?.name || 'Player').slice(0, 16),
-        x: Number(player.x.toFixed(2)),
-        y: Number((player.y || 0).toFixed(2)),
-        z: Number(player.z.toFixed(2)),
-        vx: Number((player.vx || 0).toFixed(2)),
-        vy: Number((player.vy || 0).toFixed(2)),
-        vz: Number((player.vz || 0).toFixed(2)),
-        angle: Number((player.angle || 0).toFixed(3)),
-        speed: Number((player.speed || 0).toFixed(2)),
+        x: Number(finiteOr(player.x, 0).toFixed(2)),
+        y: Number(finiteOr(player.y, 0).toFixed(2)),
+        z: Number(finiteOr(player.z, 0).toFixed(2)),
+        vx: Number(finiteOr(player.vx, 0).toFixed(2)),
+        vy: Number(finiteOr(player.vy, 0).toFixed(2)),
+        vz: Number(finiteOr(player.vz, 0).toFixed(2)),
+        angle: Number(safeAngle.toFixed(3)),
+        speed: Number(finiteOr(player.speed, 0).toFixed(2)),
         drifting: Boolean(player.drifting),
-        scale: Number((player.scale || 1).toFixed(2)),
-        hp: Math.round(player.hp ?? 100),
-        maxHp: Math.round(player.maxHp ?? 100),
+        scale: Number(safeScale.toFixed(2)),
+        hp: safeHp,
+        maxHp: safeMaxHp,
         alive: player.alive !== false,
-        survivalTime: Number((player.survivalTime || 0).toFixed(2)),
-        stars: player.stars || 1,
-        score: Math.round(player.score || 0),
-        copsWrecked: player.copsWrecked || 0,
+        survivalTime: Number(clampNum(player.survivalTime, 0, 86400, 0).toFixed(2)),
+        stars: clampNum(player.stars, 0, 5, 1),
+        score: Math.round(clampNum(player.score, 0, 10000000, 0)),
+        copsWrecked: Math.round(clampNum(player.copsWrecked, 0, 100000, 0)),
         playerRole: player.playerRole || this._lastProfile?.playerRole || 'runner',
-        copVehicleId: player.copVehicleId || this._lastProfile?.copVehicleId || 'cop_heli',
+        copVehicleId: VALID_CLOUD_COP_IDS.has(rawCopVeh) ? rawCopVeh : 'cop_heli',
         flying: Boolean(player.flying),
-        groundY: Number((player.groundY || 0).toFixed(2)),
-        turretAngle: Number((player.turretAngle || player.angle || 0).toFixed(3)),
-        copMissileCooldown: Number((player.copMissileCooldown || 0).toFixed(2)),
+        groundY: Number(finiteOr(player.groundY, 0).toFixed(2)),
+        turretAngle: Number(safeTurret.toFixed(3)),
+        copMissileCooldown: Number(Math.max(0, finiteOr(player.copMissileCooldown, 0)).toFixed(2)),
         characterMode: player.characterMode,
-        vehicleId: player.vehicleId,
+        vehicleId:
+          typeof rawVeh === 'string' && VALID_CLOUD_RACER_IDS.has(rawVeh) ? rawVeh : undefined,
         primaryColor: player.primaryColor,
         accentColor: player.accentColor,
         avatarId: player.avatarId,
-        activeBuffs: player.activeBuffs || null,
+        activeBuffs: sanitizeActiveBuffs(player.activeBuffs),
       },
     });
   }
 
   sendAbilityEvent(abilityEvent) {
-    if (!this.roomCode || !abilityEvent) return;
-    this._sendRaw({ type: 'ability_event', event: abilityEvent });
+    if (!this.roomCode || !isPlainObject(abilityEvent)) return;
+    const clean = sanitizeAbilityEventPayload(abilityEvent);
+    if (!clean) return;
+    this._sendRaw({ type: 'ability_event', event: clean });
+  }
+
+  sendBuildingDamage(damageEvent = {}) {
+    if (!this.roomCode || !damageEvent || typeof damageEvent !== 'object') return;
+    const input = Array.isArray(damageEvent) ? { events: damageEvent } : damageEvent;
+    const clean = sanitizeBuildingDamagePayload(input);
+    if (!clean) return;
+    this._sendRaw({ type: 'building_damage', ...clean });
   }
 
   sendPvpBump(bump) {
@@ -2578,8 +4383,8 @@ export class MultiplayerClient {
     if (!this.roomCode) return;
     this._sendRaw({
       type: 'horn_event',
-      x: Number.isFinite(Number(payload?.x)) ? Number(payload.x) : 0,
-      z: Number.isFinite(Number(payload?.z)) ? Number(payload.z) : 0,
+      x: finiteOr(payload?.x, 0),
+      z: finiteOr(payload?.z, 0),
     });
   }
 
@@ -2590,9 +4395,9 @@ export class MultiplayerClient {
       reason,
       killerName,
       killerId,
-      survivalTime,
-      score,
-      copsWrecked,
+      survivalTime: clampNum(survivalTime, 0, 86400, 0),
+      score: Math.round(clampNum(score, 0, 10000000, 0)),
+      copsWrecked: Math.round(clampNum(copsWrecked, 0, 100000, 0)),
     });
   }
 

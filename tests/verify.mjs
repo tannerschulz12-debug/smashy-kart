@@ -19,9 +19,16 @@ import {
   sliderToDropPct,
   dropPctToSlider,
   computeAbilityDropOdds,
+  WANTED_LEVELS,
+  createDefaultVehicleTuning,
+  createDefaultAbilityTuning,
+  resolveEffectiveVehicleTuning,
+  resolveEffectiveAbilityTuning,
+  sanitizeRoomSettingsPayload,
+  applyHostSettingsToClient,
 } from '../public/js/config.js';
 import { World } from '../public/js/world.js';
-import { buildVehicleParts } from '../public/js/models.js';
+import { buildVehicleParts, getCopWeaponMuzzleLocalOffset, transformLocalOffset } from '../public/js/models.js';
 import { Renderer3D, POV_CAMERA_RIGS } from '../public/js/renderer3d.js';
 import { AbilitySystem, NUKE_COUNTDOWN_SEC, COP_MISSILE_SPEED, RPG_ROCKET_SPEED } from '../public/js/abilities.js';
 import { SoundManager, SOUND_SLOTS } from '../public/js/audio.js';
@@ -543,8 +550,9 @@ async function runAllChecks() {
   abilities.updateProjectiles(0.05, closeCtx);
   assert.equal(closeShot.projectile.angle, preBreakAng, 'Cop missile must stop homing inside 10m horizontal distance');
 
-  // Verify Instant Heli & Tank Missile Reload toggle (default false, 0s rapid fire + 48-missile cap when true, Cruiser/SWAT keep 2.0s cooldown)
+  // Verify Instant Heli & Tank Missile Reload toggle (default false, 0s rapid fire + unlimited active missiles by default, Cruiser/SWAT keep 2.0s cooldown)
   assert.equal(settings.instantCopMissileReload, false, 'instantCopMissileReload must default to false');
+  assert.equal(settings.abilityTuning?.cop_missile?.unlimitedActive, true, 'cop_missile.unlimitedActive must default to true');
   for (const unitId of ['cop_heli', 'cop_tank']) {
     abilities.reset();
     sim.resetRun(777123, { ...settings, playerRole: 'cop', copVehicleId: unitId, aiCopsEnabled: false, instantCopMissileReload: true });
@@ -564,18 +572,33 @@ async function runAllChecks() {
     );
   }
 
-  // Firing 60 times back-to-back with instantCopMissileReload: true must enforce the 48 cop_missile safety cap
+  // Follow-up #1: Firing 65 times back-to-back with instantCopMissileReload: true must keep ALL 65 missiles active & airborne (NO 48/96 cap!)
   abilities.reset();
   sim.resetRun(777123, { ...settings, playerRole: 'cop', copVehicleId: 'cop_heli', aiCopsEnabled: false, instantCopMissileReload: true });
+  sim.localPlayer.x = 0;
+  sim.localPlayer.y = 11.5;
+  sim.localPlayer.z = 0;
+  sim.localPlayer.angle = 0;
   const capCtx = { world, cops: [], traffic: [], localPlayer: sim.localPlayer, remotePlayers: [], onEvent: () => {} };
-  for (let s = 0; s < 60; s++) {
+  const initialPositions = [];
+  for (let s = 0; s < 65; s++) {
     const shot = abilities.fireCopMissile(sim.localPlayer, capCtx);
     assert.equal(shot.used, true, `Instant-reload rapid shot #${s + 1} must fire`);
     assert.equal(sim.localPlayer.copMissileCooldown, 0);
+    initialPositions.push({ id: shot.projectile.id, x: shot.projectile.x, z: shot.projectile.z });
   }
   const activeCopMissiles = abilities.getProjectiles().filter((p) => p.type === 'cop_missile').length;
-  assert.ok(activeCopMissiles > 0 && activeCopMissiles <= 48, `cop_missile safety cap must keep active missiles <= 48, got ${activeCopMissiles}`);
-  assert.ok(abilities.getProjectiles().length <= 96, `Total projectile count must stay <= 96, got ${abilities.getProjectiles().length}`);
+  assert.equal(activeCopMissiles, 65, `Unlimited missiles must keep all 65 active, got ${activeCopMissiles}`);
+  assert.ok(abilities.getProjectiles().length >= 65, `Total projectile count must be >= 65 with no 48/96 cap, got ${abilities.getProjectiles().length}`);
+  for (let f = 0; f < 15; f++) {
+    abilities.updateProjectiles(1 / 60, capCtx);
+  }
+  const airborneAfter = abilities.getProjectiles().filter((p) => p.type === 'cop_missile');
+  assert.equal(airborneAfter.length, 65, `All 65 missiles must remain airborne after 15 frames, got ${airborneAfter.length}`);
+  for (const pos0 of initialPositions) {
+    const pNow = airborneAfter.find((p) => p.id === pos0.id);
+    assert.ok(pNow && Math.hypot(pNow.x - pos0.x, pNow.z - pos0.z) > 10, 'Each unlimited missile must advance forward in flight');
+  }
 
   // Cruiser & SWAT Siren Surge must keep normal 2.0s cooldown even when instantCopMissileReload: true
   for (const groundCopId of ['cop_cruiser', 'cop_swat']) {
@@ -620,6 +643,106 @@ async function runAllChecks() {
     5,
     'Rapid queued taps (3 same-frame + 2 consecutive frames) must fire all 5 missiles without dropping any'
   );
+
+  // Team Match regression: Human Cop cop_missile must skip teammate Human Cops (lock-on, direct hit, & blast damage) while still hitting Runners
+  abilities.reset();
+  sim.resetRun(777123, { ...settings, playerRole: 'cop', copVehicleId: 'cop_tank', aiCopsEnabled: false, instantCopMissileReload: true });
+  sim.localPlayer.x = 0;
+  sim.localPlayer.y = 0;
+  sim.localPlayer.z = 0;
+  sim.localPlayer.angle = 0;
+  sim.localPlayer.turretAngle = 0;
+  const teamCopMate = { id: 'cop_mate', name: 'TeammateCop', playerRole: 'cop', copVehicleId: 'cop_cruiser', x: 0, y: 0, z: 18, radius: 2.2, scale: 1.0, alive: true };
+  const teamRunnerEnemy = { id: 'runner_enemy', name: 'RunnerEnemy', playerRole: 'runner', vehicleId: 'kart', x: 10, y: 0, z: 42, radius: 2.0, scale: 1.0, alive: true };
+  const teamCtx = { world, cops: [], traffic: [], localPlayer: sim.localPlayer, remotePlayers: [teamCopMate, teamRunnerEnemy], onEvent: () => {} };
+  const teamLockTargets = abilities._collectCopMissileTargets(sim.localPlayer.id, teamCtx, 'cop');
+  assert.equal(teamLockTargets.some((t) => t.entity === teamCopMate), false, 'cop_missile targets must exclude teammate Human Cop');
+  assert.equal(teamLockTargets.some((t) => t.entity === teamRunnerEnemy), true, 'cop_missile targets must include enemy Runner');
+  const teamShot = abilities.fireCopMissile(sim.localPlayer, teamCtx);
+  assert.equal(teamShot.fired, true);
+  assert.notEqual(teamShot.projectile?.preferredTargetId, teamCopMate.id, 'cop_missile must not acquire initial lock on teammate Cop');
+  for (let f = 0; f < 16; f++) {
+    abilities.updateProjectiles(1 / 60, teamCtx);
+  }
+  assert.equal(
+    abilities.getProjectiles().some((p) => p.id === teamShot.projectile.id),
+    true,
+    'cop_missile must pass through teammate Human Cop without detonating on friendly direct hit'
+  );
+
+  // Remote Cop missile must neither direct-hit nor blast-damage local teammate Human Cop, while damaging local Runner
+  abilities.reset();
+  sim.resetRun(777123, { ...settings, playerRole: 'cop', copVehicleId: 'cop_cruiser', aiCopsEnabled: false });
+  sim.localPlayer.x = 0;
+  sim.localPlayer.y = 1.0;
+  sim.localPlayer.z = 12;
+  sim.localPlayer.vx = 0;
+  sim.localPlayer.vz = 0;
+  const copHpBefore = sim.localPlayer.hp;
+  const remoteCopShooter = { id: 'cop_shooter', name: 'CopShooter', playerRole: 'cop', copVehicleId: 'cop_tank', x: 0, y: 0, z: 0, vx: 0, vz: 0, angle: 0, alive: true };
+  const friendlyBlastEvents = [];
+  const friendlyRxCtx = {
+    world,
+    cops: [],
+    traffic: [],
+    localPlayer: sim.localPlayer,
+    remotePlayers: [remoteCopShooter, teamRunnerEnemy],
+    onEvent: (ev) => friendlyBlastEvents.push(ev),
+  };
+  abilities.spawnNetworkAbilityEvent(
+    { abilityId: 'cop_missile', playerId: 'cop_shooter', sourceUnit: 'tank', x: 0, y: 1.0, z: 10, angle: 0, speed: 104 },
+    friendlyRxCtx
+  );
+  for (let f = 0; f < 6; f++) {
+    abilities.updateProjectiles(1 / 60, friendlyRxCtx);
+  }
+  assert.equal(sim.localPlayer.hp, copHpBefore, 'Remote teammate cop_missile must not direct-hit local Human Cop');
+  abilities.detonateExplosion(0, 1.0, 12, 8, 'cop_shooter', 'CopShooter', null, friendlyRxCtx, {
+    maxPlayerDamage: 36,
+    powerMult: 1.0,
+    ownerRole: 'cop',
+    skipAiCops: true,
+    isCopAttack: true,
+    cause: 'cop_missile',
+  });
+  assert.equal(sim.localPlayer.hp, copHpBefore, 'cop_missile blast must deal 0 damage to teammate Human Cop');
+  assert.equal(friendlyBlastEvents.some((e) => e.type === 'pvp_slam'), false, 'cop_missile blast must not emit pvp_slam against teammate Cop');
+
+  // Verify enemy Runner IS damaged by the same cop_missile explosion
+  sim.resetRun(777123, { ...settings, playerRole: 'runner', aiCopsEnabled: false });
+  sim.localPlayer.x = 0;
+  sim.localPlayer.y = 1.0;
+  sim.localPlayer.z = 12;
+  const runnerHpBefore = sim.localPlayer.hp;
+  const enemyBlastEvents = [];
+  abilities.detonateExplosion(0, 1.0, 12, 8, 'cop_shooter', 'CopShooter', null, {
+    world,
+    cops: [],
+    traffic: [],
+    localPlayer: sim.localPlayer,
+    remotePlayers: [remoteCopShooter],
+    onEvent: (ev) => enemyBlastEvents.push(ev),
+  }, {
+    maxPlayerDamage: 36,
+    powerMult: 1.0,
+    ownerRole: 'cop',
+    skipAiCops: true,
+    isCopAttack: true,
+    cause: 'cop_missile',
+  });
+  assert.ok(sim.localPlayer.hp < runnerHpBefore, 'cop_missile blast must damage enemy Runner');
+  assert.equal(enemyBlastEvents.some((e) => e.type === 'pvp_slam'), true, 'cop_missile blast must emit pvp_slam against enemy Runner');
+
+  // Remote cop_missile speed clamp honors moving/boosted sender (senderForwardSpeed + 28) while clamping stationary spoof
+  abilities.reset();
+  const boostedShooter = { id: 'cop_boosted', playerRole: 'cop', copVehicleId: 'cop_heli', x: 0, y: 11, z: 0, vx: 0, vz: 100, speed: 100, angle: 0, alive: true };
+  abilities.spawnNetworkAbilityEvent(
+    { abilityId: 'cop_missile', playerId: 'cop_boosted', sourceUnit: 'heli', x: 0, y: 11, z: 0, angle: 0, speed: 128 },
+    { world, isParty: true, remotePlayers: [boostedShooter] }
+  );
+  const boostedNetMissile = abilities.getProjectiles().find((p) => p.ownerId === 'cop_boosted');
+  assert.equal(boostedNetMissile?.speed, 128, 'Remote cop_missile must allow boosted sender forwardSpeed + 28 (128)');
+
   sim.updateSettings(settings);
 
   console.log('3d. Checking Tactical Nuke (0.1%–1000% odds, 2x real-player kill multiplier, 5.0s live tracking, Party vs Solo NPC ban)...');
@@ -822,6 +945,402 @@ async function runAllChecks() {
   assert.equal(sim.localPlayer.playerKills, 0, 'Wrecking AI cops must NEVER increment real-player kills');
   assert.ok(abilities.getProjectiles().some((p) => p.type === 'nuke_cloud'), 'Solo Nuke detonation must spawn nuke_cloud');
 
+  console.log('3e. Checking R7 rapid-tap 20+ & 60+ missile spawning, zero self-detonation near buildings, & tap buffering...');
+  for (const unitId of ['cop_tank', 'cop_heli']) {
+    const nearBuilding = world.getVisibleChunks(0, 0).flatMap((c) => c.buildings)[0];
+    assert.ok(nearBuilding, 'Expected city building for launch-clearance test');
+
+    // 20+ rapid taps (24 same-frame + 5 single-frame = 29 missiles) right next to a building
+    abilities.reset();
+    sim.resetRun(777123, {
+      ...settings,
+      playerRole: 'cop',
+      copVehicleId: unitId,
+      aiCopsEnabled: false,
+      civilianOnlyAi: true,
+      trafficDensity: 0,
+      instantCopMissileReload: true,
+    });
+    sim.localPlayer.x = nearBuilding.minX - 2.2;
+    sim.localPlayer.z = (nearBuilding.minZ + nearBuilding.maxZ) * 0.5;
+    sim.localPlayer.angle = Math.PI; // grazing alongside building on -Z road
+    sim.localPlayer.turretAngle = Math.PI;
+    sim.update(1 / 60, { useItem: true, useItemCount: 24 }, 0.016);
+    for (let k = 0; k < 5; k++) {
+      sim.update(1 / 60, { useItem: true, useItemCount: 1 }, 0.032 + k * (1 / 60));
+    }
+    const spawned29 = abilities.getProjectiles().filter((p) => p.type === 'cop_missile');
+    assert.equal(spawned29.length, 29, `${unitId} must spawn all 29 rapid-tap missiles without dropping any`);
+    const flightFrames = unitId === 'cop_heli' ? 14 : 20;
+    for (let f = 0; f < flightFrames; f++) {
+      sim.update(1 / 60, {}, 0.2 + f * (1 / 60));
+    }
+    const flying29 = abilities.getProjectiles().filter((p) => p.type === 'cop_missile');
+    assert.equal(flying29.length, 29, `${unitId} must keep all 29 rapid-tap missiles airborne for ${flightFrames} frames near buildings`);
+
+    // 60+ rapid-tap burst (64 missiles) via Simulation.update
+    abilities.reset();
+    sim.resetRun(777123, {
+      ...settings,
+      playerRole: 'cop',
+      copVehicleId: unitId,
+      aiCopsEnabled: false,
+      civilianOnlyAi: true,
+      trafficDensity: 0,
+      instantCopMissileReload: true,
+    });
+    sim.localPlayer.x = 0;
+    sim.localPlayer.z = 0;
+    sim.localPlayer.angle = 0;
+    sim.localPlayer.turretAngle = 0;
+    sim.update(1 / 60, { useItem: true, useItemCount: 64 }, 0.016);
+    assert.equal(
+      abilities.getProjectiles().filter((p) => p.type === 'cop_missile').length,
+      64,
+      `${unitId} must spawn all 64 rapid-tap missiles in one burst`,
+    );
+    for (let f = 0; f < 15; f++) {
+      sim.update(1 / 60, {}, 0.05 + f * (1 / 60));
+    }
+    assert.equal(
+      abilities.getProjectiles().filter((p) => p.type === 'cop_missile').length,
+      64,
+      `${unitId} must keep all 64 burst missiles flying without splicing or self-detonating`,
+    );
+  }
+
+  // Verify _missileTapBufferTimer buffers early tap near end of 0.4s cooldown and auto-fires once ready
+  abilities.reset();
+  const bufSettings = {
+    ...settings,
+    playerRole: 'cop',
+    copVehicleId: 'cop_tank',
+    aiCopsEnabled: false,
+    civilianOnlyAi: true,
+    trafficDensity: 0,
+    instantCopMissileReload: false,
+    abilityTuning: {
+      ...createDefaultAbilityTuning(),
+      cop_missile: { ...createDefaultAbilityTuning().cop_missile, reloadSec: 0.4 },
+    },
+  };
+  sim.resetRun(777123, bufSettings);
+  sim.update(1 / 60, { useItem: true, useItemCount: 1 }, 0.016);
+  assert.equal(abilities.getProjectiles().filter((p) => p.type === 'cop_missile').length, 1);
+  for (let f = 0; f < 18; f++) {
+    sim.update(1 / 60, {}, 0.03 + f * (1 / 60)); // ~0.30s elapsed -> ~0.10s left (< 0.22s buffer window)
+  }
+  sim.update(1 / 60, { useItem: true, useItemCount: 1 }, 0.35);
+  assert.ok(sim._missileTapBufferTimer > 0, 'Early tap near end of reload must arm _missileTapBufferTimer');
+  for (let f = 0; f < 10; f++) {
+    sim.update(1 / 60, {}, 0.37 + f * (1 / 60));
+  }
+  assert.equal(
+    abilities.getProjectiles().filter((p) => p.type === 'cop_missile').length,
+    2,
+    'Buffered missile tap must auto-fire cleanly when cooldown completes',
+  );
+
+  console.log('3f. Checking R7 tank turret/barrel & heli side-pod muzzle offsets, hitbox clearance, & pitch sign...');
+  const tankScale = 1.5;
+  const tankMuzzle = getCopWeaponMuzzleLocalOffset('cop_tank', tankScale);
+  assert.equal(tankMuzzle.useTurretAngle, true, 'Tank muzzle must use turretAngle');
+  assert.ok(tankMuzzle.z > 3.95 * tankScale, 'Tank muzzle Z must clear barrel tip');
+  assert.ok(tankMuzzle.z > 2.75 * tankScale, 'Tank muzzle Z must clear scaled tank hitbox radius');
+
+  abilities.reset();
+  const tankYaw = Math.PI * 0.4;
+  const tankShooter = {
+    id: 'cop_tank_muzzle',
+    name: 'Tank',
+    playerRole: 'cop',
+    copVehicleId: 'cop_tank',
+    alive: true,
+    x: 20,
+    y: 0,
+    z: -15,
+    angle: 0,
+    turretAngle: tankYaw,
+    scale: tankScale,
+    baseRadius: 2.75,
+    radius: 2.75 * tankScale,
+    vx: 0,
+    vz: 0,
+    copMissileCooldown: 0,
+    items: abilities.createPlayerItemState(),
+  };
+  const tankShot = abilities.fireCopMissile(tankShooter, { world, cops: [], traffic: [], localPlayer: tankShooter, remotePlayers: [] });
+  assert.equal(tankShot.fired, true);
+  const expTankOff = transformLocalOffset(tankMuzzle.x, tankMuzzle.y, tankMuzzle.z, tankYaw, 0, 0);
+  assert.ok(Math.abs(tankShot.projectile.x - (tankShooter.x + expTankOff.x)) < 1e-6);
+  assert.ok(Math.abs(tankShot.projectile.z - (tankShooter.z + expTankOff.z)) < 1e-6);
+  assert.ok(Math.abs(tankShot.projectile.angle - tankYaw) < 1e-6, 'Tank missile angle must match turretAngle');
+  assert.ok(Math.hypot(tankShot.projectile.x - tankShooter.x, tankShot.projectile.z - tankShooter.z) > tankShooter.radius);
+
+  const heliScale = 1.4;
+  const heliYaw = 0.5;
+  const heliShooter = {
+    id: 'cop_heli_muzzle',
+    name: 'Heli',
+    playerRole: 'cop',
+    copVehicleId: 'cop_heli',
+    alive: true,
+    x: -10,
+    y: 11.5,
+    z: 12,
+    angle: heliYaw,
+    scale: heliScale,
+    baseRadius: 2.2,
+    radius: 2.2 * heliScale,
+    vx: 0,
+    vz: 0,
+    copMissileCooldown: 0,
+    items: abilities.createPlayerItemState(),
+  };
+  const hShot1 = abilities.fireCopMissile(heliShooter, { world, cops: [], traffic: [], localPlayer: heliShooter, remotePlayers: [] });
+  heliShooter.copMissileCooldown = 0;
+  const hShot2 = abilities.fireCopMissile(heliShooter, { world, cops: [], traffic: [], localPlayer: heliShooter, remotePlayers: [] });
+  assert.equal(hShot1.projectile.podSide, 1);
+  assert.equal(hShot2.projectile.podSide, -1, 'Heli missiles must alternate side pods');
+  for (const hs of [hShot1, hShot2]) {
+    const mOff = getCopWeaponMuzzleLocalOffset('cop_heli', heliScale, hs.projectile.podSide);
+    const wOff = transformLocalOffset(mOff.x, mOff.y, mOff.z, heliYaw, 0, 0);
+    assert.ok(Math.abs(hs.projectile.x - (heliShooter.x + wOff.x)) < 1e-6);
+    assert.ok(Math.abs(hs.projectile.z - (heliShooter.z + wOff.z)) < 1e-6);
+    const distFromCenter = Math.hypot(hs.projectile.x - heliShooter.x, hs.projectile.z - heliShooter.z);
+    assert.ok(distFromCenter > heliShooter.radius, 'Heli missile must spawn cleanly outside scaled hitbox radius');
+    assert.ok(hs.projectile.vy < 0 && hs.projectile.pitch > 0, 'Downward heli missile pitch must be positive (-atan2(vy, horiz))');
+    assert.ok(Math.abs(hs.projectile.pitch - (-Math.atan2(hs.projectile.vy, Math.hypot(hs.projectile.vx, hs.projectile.vz)))) < 1e-6);
+  }
+
+  console.log('3g. Checking R7 team-wide & per-vehicle Racer/Cop tuning + AI police isolation...');
+  const vt = createDefaultVehicleTuning();
+  vt.racers.team = { speedMult: 1.3, driftMult: 1.2, massMult: 1.5, scaleMult: 1.4, hpMult: 2.0 };
+  vt.racers.perVehicle.kart = { speedMult: 1.6, driftMult: 1.4, massMult: 1.2, scaleMult: 1.1, hpMult: 2.5 };
+  vt.cops.team = { speedMult: 1.2, driftMult: 1.1, massMult: 1.3, scaleMult: 1.25, hpMult: 1.5, missileReloadSec: 0.6, missileSpeedMult: 1.4, missileHomingMult: 1.8 };
+  vt.cops.perVehicle.cop_tank = { hpMult: 2.5, missileReloadSec: 0.3, missileSpeedMult: 1.7, missileHomingMult: 2.0 };
+
+  const tunedSettings = { ...settings, vehicleTuning: vt };
+  sim.resetRun(777123, { ...tunedSettings, playerRole: 'runner', vehicleId: 'sedan', aiCopsEnabled: false });
+  assert.equal(sim.localPlayer.maxHp, 200, 'Sedan inherits racers.team.hpMult=2.0');
+  assert.ok(Math.abs(sim.localPlayer.baseSpeed - 44 * 1.3) < 0.01);
+  assert.ok(Math.abs(sim.localPlayer.radius - 2.1 * 1.4) < 0.01);
+  assert.ok(Math.abs(sim.localPlayer.mass - 1.0 * 1.5) < 0.01);
+  assert.ok(Math.abs(resolveEffectiveVehicleTuning(tunedSettings, 'runner', 'sedan').driftMult - 1.2) < 1e-6);
+
+  sim.resetRun(777123, { ...tunedSettings, playerRole: 'runner', vehicleId: 'kart', aiCopsEnabled: false });
+  assert.equal(sim.localPlayer.maxHp, Math.round(85 * 2.5), 'Kart uses perVehicle.hpMult=2.5');
+  assert.ok(Math.abs(sim.localPlayer.baseSpeed - 47 * 1.6) < 0.01);
+
+  sim.resetRun(777123, { ...tunedSettings, playerRole: 'cop', copVehicleId: 'cop_tank', aiCopsEnabled: false });
+  assert.equal(sim.localPlayer.maxHp, Math.round(220 * 2.5), 'cop_tank uses perVehicle.hpMult=2.5');
+  const tankFireTuned = abilities.fireCopMissile(sim.localPlayer, { world, cops: [], traffic: [], localPlayer: sim.localPlayer, remotePlayers: [] });
+  assert.ok(Math.abs(sim.localPlayer.copMissileCooldown - 0.3) < 1e-6, 'cop_tank uses perVehicle missileReloadSec=0.3');
+  assert.ok(tankFireTuned.projectile.speed > COP_MISSILE_SPEED * 1.4, 'cop_tank uses perVehicle missileSpeedMult=1.7');
+  assert.ok(tankFireTuned.projectile.turnRate > 2.0, 'cop_tank uses perVehicle missileHomingMult=2.0');
+
+  sim.resetRun(777123, { ...tunedSettings, playerRole: 'cop', copVehicleId: 'cop_heli', aiCopsEnabled: false });
+  assert.equal(sim.localPlayer.maxHp, Math.round(135 * 1.5), 'cop_heli inherits cops.team.hpMult=1.5');
+  abilities.fireCopMissile(sim.localPlayer, { world, cops: [], traffic: [], localPlayer: sim.localPlayer, remotePlayers: [] });
+  assert.ok(Math.abs(sim.localPlayer.copMissileCooldown - 0.6) < 1e-6, 'cop_heli inherits cops.team missileReloadSec=0.6');
+
+  // AI Police isolation: extreme vehicleTuning.cops must NOT mutate AI police stats!
+  const extremeCopVt = createDefaultVehicleTuning();
+  extremeCopVt.cops.team = { speedMult: 2.0, driftMult: 1.8, massMult: 2.5, scaleMult: 2.0, hpMult: 3.0, missileReloadSec: 0.2, missileSpeedMult: 2.0, missileHomingMult: 2.0 };
+  sim.resetRun(777123, { ...settings, playerRole: 'runner', aiCopsEnabled: true, civilianOnlyAi: false, startStars: 1, vehicleTuning: extremeCopVt });
+  for (let s = 0; s < 40; s++) sim.update(0.05, {}, (s + 1) * 0.05);
+  assert.ok(sim.cops.length > 0, 'AI cops must spawn when aiCopsEnabled: true and civilianOnlyAi: false');
+  for (const aiCop of sim.cops) {
+    assert.equal(aiCop.scale, 1.0, 'AI police scale must stay 1.0 regardless of vehicleTuning.cops');
+    if (aiCop.type === 'cruiser') {
+      assert.equal(aiCop.maxHp, 45, 'AI cruiser maxHp must remain COP_SPECS.cruiser.maxHp (45)');
+      assert.ok(Math.abs(aiCop.baseSpeed - 47 * WANTED_LEVELS[0].speedMult) < 0.05, 'AI cruiser speed must remain governed by COP_SPECS + wanted level');
+    }
+  }
+
+  console.log('3h. Checking R7 civilianOnlyAi mode (suppresses AI cops & outlaws while keeping civilian traffic)...');
+  sim.resetRun(777123, { ...settings, playerRole: 'runner', aiCopsEnabled: true, civilianOnlyAi: true, startStars: 5, trafficDensity: 1.2 });
+  assert.equal(sim.cops.length, 0);
+  assert.equal(sim.wantedStars, 0);
+  const civRunnerEvents = [];
+  for (let s = 0; s < 120; s++) {
+    civRunnerEvents.push(...sim.update(0.05, {}, (s + 1) * 0.05));
+  }
+  assert.equal(sim.cops.length, 0, 'civilianOnlyAi: true must keep 0 AI cops for runner');
+  assert.equal(sim.wantedStars, 0);
+  assert.equal(sim.localPlayer.bustedProgress, 0);
+  assert.equal(civRunnerEvents.some((e) => e.type === 'star_up'), false);
+  assert.ok(sim.traffic.length > 0, 'civilianOnlyAi: true must keep civilian traffic active');
+  assert.ok(sim.traffic.every((c) => !c.isOutlaw), 'civilianOnlyAi: true must spawn zero outlaw racers');
+
+  // Solo Cop with civilianOnlyAi: true also spawns civilian traffic only (no outlaws, no AI cops)
+  sim.resetRun(777123, { ...settings, playerRole: 'cop', copVehicleId: 'cop_heli', aiCopsEnabled: true, civilianOnlyAi: true, trafficDensity: 1.2 });
+  for (let s = 0; s < 100; s++) sim.update(0.05, {}, (s + 1) * 0.05);
+  assert.equal(sim.cops.length, 0);
+  assert.ok(sim.traffic.length > 0 && sim.traffic.every((c) => !c.isOutlaw), 'Solo cop with civilianOnlyAi: true must have civilian traffic only');
+
+  // Mid-run toggle from normal solo cop (with outlaws) -> civilianOnlyAi: true clears outlaws
+  sim.resetRun(777123, { ...settings, playerRole: 'cop', copVehicleId: 'cop_heli', aiCopsEnabled: true, civilianOnlyAi: false, trafficDensity: 1.2 });
+  for (let s = 0; s < 40; s++) sim.update(0.05, {}, (s + 1) * 0.05);
+  assert.ok(sim.traffic.some((c) => c.isOutlaw), 'Solo cop with civilianOnlyAi: false spawns outlaws');
+  sim.updateSettings({ civilianOnlyAi: true });
+  assert.equal(sim.cops.length, 0);
+  assert.ok(sim.traffic.every((c) => !c.isOutlaw), 'Mid-run toggle civilianOnlyAi: true must purge outlaw racers');
+
+  console.log('3i. Checking R7 all 9 editable abilities measurably affect gameplay...');
+  const baseAbMap = createDefaultAbilityTuning();
+  const tunedAbMap = {
+    cop_missile: { speedMult: 1.5, homingMult: 1.8, radiusMult: 1.6, powerMult: 1.7, reloadSec: 0.7, unlimitedActive: true },
+    homing_rocket: { speedMult: 1.5, homingMult: 1.6, radiusMult: 1.7, powerMult: 1.5 },
+    super_horn: { radiusMult: 1.7, powerMult: 1.6, durationMult: 1.5 },
+    bomb_toss: { speedMult: 1.5, radiusMult: 1.6, powerMult: 1.5, fuseMult: 1.6 },
+    tactical_nuke: { speedMult: 1.4, radiusMult: 1.5, powerMult: 1.6, countdownMult: 0.5 },
+    lightning_zap: { radiusMult: 1.6, powerMult: 1.5, durationMult: 1.5 },
+    sugar_rush: { speedMult: 1.4, powerMult: 1.5, durationMult: 1.5 },
+    star_power: { speedMult: 1.35, powerMult: 1.5, durationMult: 1.5 },
+    mega_giant: { speedMult: 1.3, scaleMult: 1.4, powerMult: 1.5, durationMult: 1.5 },
+  };
+  const abBaseSys = new AbilitySystem({ ...createDefaultSettings(), abilityTuning: baseAbMap });
+  const abTunedSys = new AbilitySystem({ ...createDefaultSettings(), abilityTuning: tunedAbMap });
+  const mkPlayer = (id, role = 'runner') => ({
+    id, name: id, playerRole: role, copVehicleId: 'cop_heli', alive: true,
+    x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, angle: 0, baseSpeed: 44, maxSpeed: 44,
+    baseRadius: 2.1, radius: 2.1, baseScale: 1.0, scale: 1.0, scaleMult: 1.0,
+    hp: 100, maxHp: 100, copMissileCooldown: 0, items: abBaseSys.createPlayerItemState(),
+  });
+
+  // 1. cop_missile
+  const pCmB = mkPlayer('cmB', 'cop');
+  const pCmT = mkPlayer('cmT', 'cop');
+  const rCmB = abBaseSys.fireCopMissile(pCmB, { world });
+  const rCmT = abTunedSys.fireCopMissile(pCmT, { world });
+  assert.ok(rCmT.projectile.speed > rCmB.projectile.speed);
+  assert.ok(rCmT.projectile.turnRate > rCmB.projectile.turnRate);
+  assert.ok(rCmT.projectile.blastRadius > rCmB.projectile.blastRadius);
+  assert.ok(rCmT.projectile.damage > rCmB.projectile.damage);
+  assert.ok(pCmT.copMissileCooldown < pCmB.copMissileCooldown);
+
+  // 2. homing_rocket
+  const pHrB = mkPlayer('hrB'); pHrB.items.heldItem = 'homing_rocket'; pHrB.items.charges = 1;
+  const pHrT = mkPlayer('hrT'); pHrT.items.heldItem = 'homing_rocket'; pHrT.items.charges = 1;
+  abBaseSys.useHeldItem(pHrB, { world });
+  abTunedSys.useHeldItem(pHrT, { world });
+  const rkB = abBaseSys.getProjectiles().find((p) => p.type === 'rpg_rocket');
+  const rkT = abTunedSys.getProjectiles().find((p) => p.type === 'rpg_rocket');
+  assert.ok(rkT.speed > rkB.speed && rkT.turnRate > rkB.turnRate && rkT.blastRadius > rkB.blastRadius && rkT.maxPlayerDamage > rkB.maxPlayerDamage);
+
+  // 3. super_horn (boundary cop at 26m is hit only by tuned 34m shockwave, not default 20m)
+  const pShB = mkPlayer('shB'); pShB.items.heldItem = 'super_horn'; pShB.items.charges = 1;
+  const pShT = mkPlayer('shT'); pShT.items.heldItem = 'super_horn'; pShT.items.charges = 1;
+  const copShB = { id: 'cShB', type: 'cruiser', x: 26, y: 0, z: 0, vx: 0, vz: 0, alive: true, wrecked: false, radius: 2.0 };
+  const copShT = { id: 'cShT', type: 'cruiser', x: 26, y: 0, z: 0, vx: 0, vz: 0, alive: true, wrecked: false, radius: 2.0 };
+  abBaseSys.useHeldItem(pShB, { world, cops: [copShB] });
+  abTunedSys.useHeldItem(pShT, { world, cops: [copShT] });
+  assert.equal(copShB.vx, 0, 'Default 20m Super Horn must miss cop at 26m');
+  assert.ok(copShT.vx > 0, 'Tuned 34m Super Horn must blast cop at 26m');
+
+  // 4. bomb_toss
+  const pBtB = mkPlayer('btB'); pBtB.items.heldItem = 'bomb_toss'; pBtB.items.charges = 1;
+  const pBtT = mkPlayer('btT'); pBtT.items.heldItem = 'bomb_toss'; pBtT.items.charges = 1;
+  abBaseSys.useHeldItem(pBtB, { world });
+  abTunedSys.useHeldItem(pBtT, { world });
+  const bmB = abBaseSys.getProjectiles().find((p) => p.type === 'bobomb');
+  const bmT = abTunedSys.getProjectiles().find((p) => p.type === 'bobomb');
+  assert.ok(bmT.vz > bmB.vz && bmT.blastRadius > bmB.blastRadius && bmT.fuseTimer > bmB.fuseTimer && bmT.maxPlayerDamage > bmB.maxPlayerDamage);
+
+  // 5. tactical_nuke
+  const pTnB = mkPlayer('tnB'); pTnB.items.heldItem = 'tactical_nuke'; pTnB.items.charges = 1;
+  const pTnT = mkPlayer('tnT'); pTnT.items.heldItem = 'tactical_nuke'; pTnT.items.charges = 1;
+  const nukeTgt = { id: 'n_tgt', alive: true, x: 20, y: 0, z: 20, radius: 2.0 };
+  abBaseSys.useHeldItem(pTnB, { world, remotePlayers: [nukeTgt] });
+  abTunedSys.useHeldItem(pTnT, { world, remotePlayers: [nukeTgt] });
+  const nkB = abBaseSys.getProjectiles().find((p) => p.type === 'tactical_nuke');
+  const nkT = abTunedSys.getProjectiles().find((p) => p.type === 'tactical_nuke');
+  assert.ok(nkT.blastRadius > nkB.blastRadius && nkT.countdown < nkB.countdown && nkT.powerMult > nkB.powerMult && nkT.speedMult > nkB.speedMult);
+
+  // 6. lightning_zap
+  const pLzB = mkPlayer('lzB'); pLzB.items.heldItem = 'lightning_zap'; pLzB.items.charges = 1;
+  const pLzT = mkPlayer('lzT'); pLzT.items.heldItem = 'lightning_zap'; pLzT.items.charges = 1;
+  const copLzB = { id: 'cLzB', type: 'cruiser', x: 95, y: 0, z: 0, alive: true, wrecked: false, radius: 2.0, shrunkTimer: 0 };
+  const copLzT = { id: 'cLzT', type: 'cruiser', x: 95, y: 0, z: 0, alive: true, wrecked: false, radius: 2.0, shrunkTimer: 0 };
+  abBaseSys.useHeldItem(pLzB, { world, cops: [copLzB] });
+  abTunedSys.useHeldItem(pLzT, { world, cops: [copLzT] });
+  assert.equal(copLzB.shrunkTimer, 0, 'Default 75m Lightning must miss cop at 95m');
+  assert.ok(copLzT.shrunkTimer > 6.5, 'Tuned 120m Lightning must zap cop at 95m with scaled duration');
+
+  // 7, 8, 9. sugar_rush, star_power, mega_giant
+  for (const [abId, durKey, spdKey, pwrKey] of [
+    ['sugar_rush', 'sugarTimer', 'sugarSpeedFactor', 'sugarPowerMult'],
+    ['star_power', 'starTimer', 'starSpeedFactor', 'starPowerMult'],
+    ['mega_giant', 'megaTimer', 'megaSpeedFactor', 'megaPowerMult'],
+  ]) {
+    const pB = mkPlayer('b_' + abId); pB.items.heldItem = abId; pB.items.charges = 1;
+    const pT = mkPlayer('t_' + abId); pT.items.heldItem = abId; pT.items.charges = 1;
+    abBaseSys.useHeldItem(pB, { world });
+    abTunedSys.useHeldItem(pT, { world });
+    assert.ok(pT[durKey] > pB[durKey], `${abId} durationMult must increase ${durKey}`);
+    assert.ok(pT[spdKey] > pB[spdKey], `${abId} speedMult must increase ${spdKey}`);
+    assert.ok(pT[pwrKey] > pB[pwrKey], `${abId} powerMult must increase ${pwrKey}`);
+    if (abId === 'mega_giant') {
+      assert.ok(pT.scale > pB.scale && pT.radius > pB.radius, 'mega_giant scaleMult must increase scale & radius');
+    }
+  }
+
+  console.log('3j. Checking R7 destructible buildings (OFF vs ON, level scaling, explosion events, rubble collision bypass, >265 chunk eviction persistence, & round reset)...');
+  const dWorldOff = new World(777123, 'city', { destructibleBuildingsEnabled: false });
+  const targetBOff = dWorldOff.getVisibleChunks(0, 0).flatMap((c) => c.buildings)[0];
+  assert.ok(targetBOff, 'Expected building for destructible test');
+  const offDmg = dWorldOff.damageBuilding(targetBOff, 9999);
+  assert.equal(offDmg.damaged, false, 'destructibleBuildingsEnabled: false must prevent building damage');
+  const bCx = (targetBOff.minX + targetBOff.maxX) * 0.5;
+  const bCz = (targetBOff.minZ + targetBOff.maxZ) * 0.5;
+  assert.equal(dWorldOff.resolveBuildingCollision({ x: bCx, y: 0, z: bCz, vx: 0, vz: 0, radius: 2.0 }).hit, true);
+
+  // Destruction level scaling (0.5x vs 2.5x = 5x HP loss)
+  const dWorldLow = new World(777123, 'city', { destructibleBuildingsEnabled: true, buildingDestructionLevel: 0.5 });
+  const dWorldHigh = new World(777123, 'city', { destructibleBuildingsEnabled: true, buildingDestructionLevel: 2.5 });
+  const bLow = dWorldLow.getVisibleChunks(0, 0).flatMap((c) => c.buildings)[0];
+  const bHigh = dWorldHigh.getVisibleChunks(0, 0).flatMap((c) => c.buildings)[0];
+  const rLow = dWorldLow.damageBuilding(bLow, 20);
+  const rHigh = dWorldHigh.damageBuilding(bHigh, 20);
+  assert.ok(Math.abs((rHigh.maxHp - rHigh.hp) - 5 * (rLow.maxHp - rLow.hp)) < 1e-6, 'buildingDestructionLevel must scale HP loss proportionally');
+
+  // Explosion emits building_damage, collapses building to passable rubble, persists across >265 chunk evictions, and resets on world.reset
+  const dWorld = new World(777123, 'city', { destructibleBuildingsEnabled: true, buildingDestructionLevel: 2.0 });
+  const dAb = new AbilitySystem({ ...createDefaultSettings(), destructibleBuildingsEnabled: true, buildingDestructionLevel: 2.0 });
+  const targetB = dWorld.getVisibleChunks(0, 0).flatMap((c) => c.buildings)[0];
+  const tbX = (targetB.minX + targetB.maxX) * 0.5;
+  const tbZ = (targetB.minZ + targetB.maxZ) * 0.5;
+  const bEvents = [];
+  dAb.detonateExplosion(tbX, 1, tbZ, 25, 'tester', 'Tester', null, {
+    world: dWorld,
+    cops: [],
+    traffic: [],
+    onEvent: (ev) => bEvents.push(ev),
+  }, { powerMult: 10, buildingPower: 2000, cause: 'tactical_nuke' });
+  const dmgEvt = bEvents.find((e) => e.type === 'building_damage' && e.buildingId === targetB.id);
+  assert.ok(dmgEvt && dmgEvt.destroyed === true, 'Explosion must emit building_damage with destroyed: true');
+  assert.equal(dWorld.getBuildingState(targetB).destroyed, true);
+  assert.equal(dWorld.resolveBuildingCollision({ x: tbX, y: 0, z: tbZ, vx: 0, vz: 0, radius: 2.0 }).hit, false, 'Destroyed rubble must bypass collision');
+
+  // Evict targetB's chunk by visiting >265 distant chunks
+  for (let gx = -38; gx <= 38; gx += 6) {
+    for (let gz = -38; gz <= 38; gz += 6) {
+      if (Math.abs(gx) <= 3 && Math.abs(gz) <= 3) continue;
+      dWorld.update(1 / 60, gx * 60, gz * 60);
+    }
+  }
+  assert.equal(dWorld.chunks.has(targetB.chunkKey), false, 'Original chunk must be evicted after visiting >265 distant chunks');
+  dWorld.update(1 / 60, tbX, tbZ);
+  assert.equal(dWorld.getBuildingState(targetB).destroyed, true, 'Destroyed state must persist across chunk eviction');
+  assert.equal(dWorld.resolveBuildingCollision({ x: tbX, y: 0, z: tbZ, vx: 0, vz: 0, radius: 2.0 }).hit, false);
+
+  const epochBeforeReset = dWorld.resetEpoch;
+  dWorld.reset(777123, 'city', { destructibleBuildingsEnabled: true, buildingDestructionLevel: 2.0 });
+  assert.equal(dWorld.resetEpoch, epochBeforeReset + 1);
+  assert.equal(dWorld.getBuildingState(targetB).destroyed, false);
+  assert.equal(dWorld.resolveBuildingCollision({ x: tbX, y: 0, z: tbZ, vx: 0, vz: 0, radius: 2.0 }).hit, true, 'Round reset must restore solid collision');
+
   console.log('4. Checking QR code generator...');
   const qr = generateQrMatrix('http://192.168.1.35:4567/?room=KART');
   assert.ok(qr.size >= 25);
@@ -933,6 +1452,8 @@ async function runAllChecks() {
     assert.equal(iconRes.status, 200, 'icon-180.png must serve 200 OK');
     const swRes = await httpGet(`http://127.0.0.1:${port}/sw.js`);
     assert.equal(swRes.status, 200, 'sw.js must serve 200 OK');
+    assert.ok(swRes.body.includes("CACHE_NAME = 'smashy-kart-shell-v6'"), 'sw.js CACHE_NAME must be bumped to smashy-kart-shell-v6');
+    assert.equal(swRes.body.includes('smashy-kart-shell-v5'), false, 'sw.js must not reference stale v5 cache');
 
     const mainJsRes = await httpGet(`http://127.0.0.1:${port}/js/main.js`);
     assert.equal(mainJsRes.status, 200);
@@ -980,7 +1501,7 @@ async function runAllChecks() {
       code: created.code,
       profile: { name: 'Friend', characterMode: 'runner', vehicleId: 'kart', avatarDataUrl: fakeAvatar, ready: true },
     });
-    await p2.waitFor((m) => m.type === 'room_joined');
+    const p2Joined = await p2.waitFor((m) => m.type === 'room_joined');
     const syncedRoom = await p1.waitFor((m) => m.type === 'room_state' && m.players?.length === 2);
     assert.equal(syncedRoom.players[1].avatarDataUrl.length, fakeAvatar.length);
 
@@ -1087,6 +1608,64 @@ async function runAllChecks() {
     );
     assert.equal(resetRoom.settings.instantCopMissileReload, false, 'Room must sync instantCopMissileReload: false back to guests');
 
+    // Verify LAN WS host sanitization & sync for vehicleTuning, civilianOnlyAi, abilityTuning, destructibleBuildingsEnabled, buildingDestructionLevel, prototype stripping, unknown vehicle rejection, NOT_HOST, & building_damage relay
+    const dirtyPatch = JSON.parse(JSON.stringify({
+      civilianOnlyAi: true,
+      destructibleBuildingsEnabled: true,
+      buildingDestructionLevel: 99,
+      vehicleTuning: {
+        racers: {
+          team: { hpMult: 99, speedMult: 1.35 },
+          perVehicle: { kart: { hpMult: 2.1 }, ufo: { hpMult: 2.9 } },
+        },
+        cops: {
+          team: { hpMult: 1.5, missileReloadSec: 0.5 },
+          perVehicle: { cop_tank: { missileSpeedMult: 1.6 } },
+        },
+      },
+      abilityTuning: {
+        cop_missile: { speedMult: 1.4, unlimitedActive: true },
+        tactical_nuke: { radiusMult: 99, powerMult: 1.5, countdownMult: 0.5 },
+      },
+    }));
+    Object.defineProperty(dirtyPatch, '__proto__', { value: { polluted: true }, enumerable: true, configurable: true });
+
+    p1.send({ type: 'update_room_settings', settings: dirtyPatch });
+    const r7Updated = await p2.waitFor(
+      (m) => m.type === 'room_settings_updated' && m.settings?.civilianOnlyAi === true && m.settings?.destructibleBuildingsEnabled === true
+    );
+    const r7State = await p2.waitFor(
+      (m) => m.type === 'room_state' && m.settings?.civilianOnlyAi === true && m.settings?.destructibleBuildingsEnabled === true
+    );
+    assert.equal(r7Updated.settings.buildingDestructionLevel, 3.0, 'LAN server must clamp buildingDestructionLevel to 3.0');
+    assert.equal(r7Updated.settings.vehicleTuning.racers.team.hpMult, 3.0, 'LAN server must clamp racers.team.hpMult to 3.0');
+    assert.equal(r7Updated.settings.vehicleTuning.racers.perVehicle.kart?.hpMult, 2.1);
+    assert.equal(Object.hasOwn(r7Updated.settings.vehicleTuning.racers.perVehicle, 'ufo'), false, 'LAN server must reject unknown vehicle ufo');
+    assert.equal(r7Updated.settings.vehicleTuning.cops.perVehicle.cop_tank?.missileSpeedMult, 1.6);
+    assert.equal(r7Updated.settings.abilityTuning.tactical_nuke.radiusMult, 2.5, 'LAN server must clamp abilityTuning radiusMult to 2.5');
+    assert.equal(r7Updated.settings.abilityTuning.cop_missile.unlimitedActive, true);
+    assert.equal(({}).polluted, undefined, 'LAN sanitizer must strip __proto__');
+    assert.equal(r7State.settings.buildingDestructionLevel, 3.0);
+
+    // Guest applies host settings via applyHostSettingsToClient
+    const guestApplied = applyHostSettingsToClient(createDefaultSettings(), r7Updated.settings, { isHost: false });
+    assert.equal(guestApplied.civilianOnlyAi, true);
+    assert.equal(guestApplied.destructibleBuildingsEnabled, true);
+    assert.equal(guestApplied.buildingDestructionLevel, 3.0);
+    assert.equal(guestApplied.vehicleTuning.racers.perVehicle.kart.hpMult, 2.1);
+    assert.equal(guestApplied.abilityTuning.tactical_nuke.radiusMult, 2.5);
+
+    // Non-host guest update_room_settings MUST be rejected with NOT_HOST
+    p2.send({ type: 'update_room_settings', settings: { civilianOnlyAi: false } });
+    const notHostErr = await p2.waitFor((m) => m.type === 'error' && m.code === 'NOT_HOST');
+    assert.equal(notHostErr.code, 'NOT_HOST', 'Non-host update_room_settings must return NOT_HOST');
+
+    // building_damage relay p1 -> p2
+    p1.send({ type: 'building_damage', buildingId: '0,0:b0', chunkKey: '0,0', damage: 80, damageFrac: 0.75, destroyed: true, x: 10, y: 0, z: 12 });
+    const bdRecv = await p2.waitFor((m) => m.type === 'building_damage' && m.buildingId === '0,0:b0');
+    assert.equal(bdRecv.destroyed, true);
+    assert.equal(bdRecv.damageFrac, 0.75);
+
     for (const ck of extraClients) ck.close();
     await p1.waitFor((m) => m.type === 'room_state' && m.players?.length === 2);
 
@@ -1146,8 +1725,13 @@ async function runAllChecks() {
     const cd2 = await p2.waitFor((m) => m.type === 'match_countdown');
     assert.equal(cd1.seed, 888999);
     assert.equal(cd2.seed, 888999);
+    assert.equal(cd2.settings.civilianOnlyAi, true, 'match_countdown.settings must carry civilianOnlyAi');
+    assert.equal(cd2.settings.destructibleBuildingsEnabled, true, 'match_countdown.settings must carry destructibleBuildingsEnabled');
+    assert.equal(cd2.settings.buildingDestructionLevel, 3.0);
+    assert.equal(cd2.settings.vehicleTuning.racers.perVehicle.kart?.hpMult, 2.1);
+    assert.equal(cd2.settings.abilityTuning.tactical_nuke.radiusMult, 2.5);
 
-    p1.send({ type: 'pvp_bump', fromName: 'Tanner', vx: 25, vy: 5, vz: 10 });
+    p1.send({ type: 'pvp_bump', targetId: p2Joined.playerId, fromName: 'Tanner', vx: 25, vy: 5, vz: 10 });
     const bumpRecv = await p2.waitFor((m) => m.type === 'pvp_bump');
     assert.equal(bumpRecv.vx, 25);
 

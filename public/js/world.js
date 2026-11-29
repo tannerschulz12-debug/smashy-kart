@@ -1,6 +1,6 @@
 // Deterministic Seeded 3D Smashy Road World (4800x4800, 6400 chunks, outer rivers, airport runways, bridges, ramps, ? & sugar boxes)
 
-import { WORLD_CONFIG, BIOMES } from './config.js';
+import { WORLD_CONFIG, BIOMES, BUILDING_DESTRUCTION_BOUNDS } from './config.js';
 
 const {
   WORLD_SIZE,
@@ -42,6 +42,17 @@ function hashChunkSeed(worldSeed, cx, cz, salt = 0) {
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function readFiniteNumber(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 function smoothstep01(t) {
@@ -91,20 +102,56 @@ export class World {
     this.collectedBoxes = new Set();
     this.geysers = [];
     this.time = 0;
+    this.resetEpoch = 0;
     this.reset(seed, biomeId, options);
+  }
+
+  _normalizeOptions(options = {}, fallback = null, isUpdate = false) {
+    const rawDensity = readFiniteNumber(options?.itemBoxDensity);
+    const rawSugar = readFiniteNumber(options?.sugarBoxRate);
+    const rawDestruction = readFiniteNumber(options?.buildingDestructionLevel);
+    const baseFallback = fallback || {};
+    let destructibleEnabled = false;
+    if (isUpdate) {
+      if (
+        options &&
+        Object.hasOwn(options, 'destructibleBuildingsEnabled') &&
+        options.destructibleBuildingsEnabled !== undefined
+      ) {
+        destructibleEnabled = Boolean(options.destructibleBuildingsEnabled);
+      } else {
+        destructibleEnabled = Boolean(baseFallback.destructibleBuildingsEnabled);
+      }
+    } else {
+      destructibleEnabled = Boolean(options?.destructibleBuildingsEnabled);
+    }
+
+    return {
+      ...baseFallback,
+      ...(options || {}),
+      itemBoxDensity: clamp(rawDensity !== null ? rawDensity : (baseFallback.itemBoxDensity ?? 1.2), 0.1, 5.0),
+      sugarBoxRate: clamp(rawSugar !== null ? rawSugar : (baseFallback.sugarBoxRate ?? 1.0), 0.0, 5.0),
+      destructibleBuildingsEnabled: destructibleEnabled,
+      buildingDestructionLevel: clamp(
+        rawDestruction !== null
+          ? rawDestruction
+          : (baseFallback.buildingDestructionLevel ?? BUILDING_DESTRUCTION_BOUNDS.default),
+        BUILDING_DESTRUCTION_BOUNDS.min,
+        BUILDING_DESTRUCTION_BOUNDS.max
+      ),
+    };
   }
 
   reset(seed = 777123, biomeId = 'city', options = { itemBoxDensity: 1.2, sugarBoxRate: 1.0 }) {
     this.seed = (Number(seed) || 777123) >>> 0;
     this.biomeId = BIOMES[biomeId] ? biomeId : 'city';
     this.biome = BIOMES[this.biomeId];
-    const rawDensity = Number(options?.itemBoxDensity);
-    const rawSugar = Number(options?.sugarBoxRate);
-    this.options = {
-      ...(options || {}),
-      itemBoxDensity: clamp(Number.isFinite(rawDensity) ? rawDensity : 1.2, 0.1, 5.0),
-      sugarBoxRate: clamp(Number.isFinite(rawSugar) ? rawSugar : 1.0, 0.0, 5.0),
-    };
+    this.resetEpoch = (this.resetEpoch || 0) + 1;
+    this.buildingVersion = 0;
+    this.buildingStates = new Map();
+    this.chunkBuildingVersions = new Map();
+    this.dirtyBuildingChunkKeys = new Set();
+    this.options = this._normalizeOptions(options, null, false);
     this.chunks = new Map();
     this.collectedBoxes = new Set();
     this.smashedPropIds = new Set();
@@ -120,6 +167,22 @@ export class World {
         this._getOrCreateChunk(cx, cz);
       }
     }
+  }
+
+  updateOptions(options = {}) {
+    const prevEnabled = Boolean(this.options?.destructibleBuildingsEnabled);
+    this.options = this._normalizeOptions(options, this.options, true);
+    if (prevEnabled !== this.options.destructibleBuildingsEnabled && this.buildingStates.size > 0) {
+      this.buildingVersion++;
+      for (const buildingId of this.buildingStates.keys()) {
+        const chunkKey = this._extractChunkKey(buildingId);
+        if (chunkKey) {
+          this.dirtyBuildingChunkKeys.add(chunkKey);
+          this.chunkBuildingVersions.set(chunkKey, (this.chunkBuildingVersions.get(chunkKey) || 0) + 1);
+        }
+      }
+    }
+    return this.options;
   }
 
   _computeSugarProb(baseProb = 0.24) {
@@ -397,6 +460,7 @@ export class World {
     const addBuilding = (bx, bz, bw, bd, height, styleOpts = {}) => {
       const b = {
         id: `${key}:b${chunk.buildings.length}`,
+        chunkKey: key,
         x: bx,
         z: bz,
         w: bw,
@@ -1458,6 +1522,228 @@ export class World {
     };
   }
 
+  _computeBuildingMaxHp(building) {
+    const w = Math.max(2, Number(building?.w) || 8);
+    const d = Math.max(2, Number(building?.d) || 8);
+    const h = Math.max(2, Number(building?.height) || 8);
+    const tiers = Math.max(1, Number(building?.tiers) || 1);
+    const footprint = Math.sqrt(w * d);
+    return Math.max(40, Math.round(45 + footprint * 4.5 + h * 3.5 + (tiers - 1) * 20));
+  }
+
+  _extractChunkKey(buildingOrId) {
+    if (buildingOrId && typeof buildingOrId === 'object') {
+      if (typeof buildingOrId.chunkKey === 'string') return buildingOrId.chunkKey;
+      if (typeof buildingOrId.id === 'string') {
+        const idx = buildingOrId.id.lastIndexOf(':');
+        return idx > 0 ? buildingOrId.id.slice(0, idx) : null;
+      }
+      return null;
+    }
+    if (typeof buildingOrId === 'string') {
+      const idx = buildingOrId.lastIndexOf(':');
+      return idx > 0 ? buildingOrId.slice(0, idx) : null;
+    }
+    return null;
+  }
+
+  _findBuildingById(buildingId) {
+    if (typeof buildingId !== 'string') return null;
+    const colonIdx = buildingId.lastIndexOf(':');
+    if (colonIdx <= 0) return null;
+    const chunkKey = buildingId.slice(0, colonIdx);
+    let chunk = this.chunks.get(chunkKey);
+    if (!chunk) {
+      const parts = chunkKey.split(',');
+      if (parts.length !== 2) return null;
+      const cx = Number(parts[0]);
+      const cz = Number(parts[1]);
+      if (!Number.isInteger(cx) || !Number.isInteger(cz)) return null;
+      if (cx < MIN_CHUNK || cx > MAX_CHUNK || cz < MIN_CHUNK || cz > MAX_CHUNK) return null;
+      chunk = this._getOrCreateChunk(cx, cz);
+    }
+    if (!chunk || !Array.isArray(chunk.buildings)) return null;
+    return chunk.buildings.find((b) => b.id === buildingId) || null;
+  }
+
+  getBuildingState(building) {
+    const target = typeof building === 'string' ? this._findBuildingById(building) : building;
+    if (!target) {
+      return { hp: 0, maxHp: 0, damageFrac: 0, destroyed: false };
+    }
+    const maxHp = this._computeBuildingMaxHp(target);
+    if (!this.options?.destructibleBuildingsEnabled) {
+      return { hp: maxHp, maxHp, damageFrac: 0, destroyed: false };
+    }
+    const saved = target.id ? this.buildingStates.get(target.id) : null;
+    if (saved) {
+      return {
+        hp: saved.hp,
+        maxHp: saved.maxHp,
+        damageFrac: saved.damageFrac,
+        destroyed: saved.destroyed,
+      };
+    }
+    return { hp: maxHp, maxHp, damageFrac: 0, destroyed: false };
+  }
+
+  getChunkBuildingVersion(chunkKey) {
+    return this.chunkBuildingVersions.get(chunkKey) || 0;
+  }
+
+  getBuildingCollisionBox(building) {
+    const target = typeof building === 'string' ? this._findBuildingById(building) : building;
+    if (!target) return null;
+    const state = this.getBuildingState(target);
+    return {
+      minX: target.minX,
+      maxX: target.maxX,
+      minZ: target.minZ,
+      maxZ: target.maxZ,
+      height: state.destroyed ? 0 : target.height,
+      destroyed: state.destroyed,
+    };
+  }
+
+  damageBuilding(buildingOrId, baseDamage, impactPos = null) {
+    const building =
+      typeof buildingOrId === 'string' ? this._findBuildingById(buildingOrId) : buildingOrId;
+    const buildingId = building?.id || (typeof buildingOrId === 'string' ? buildingOrId : null);
+    const chunkKey = this._extractChunkKey(building || buildingId);
+
+    if (!building || !buildingId) {
+      return {
+        damaged: false,
+        destroyed: false,
+        newlyDestroyed: false,
+        buildingId,
+        chunkKey,
+        damageFrac: 0,
+        hp: 0,
+        maxHp: 0,
+      };
+    }
+
+    const maxHp = this._computeBuildingMaxHp(building);
+    if (!this.options?.destructibleBuildingsEnabled) {
+      return {
+        damaged: false,
+        destroyed: false,
+        newlyDestroyed: false,
+        buildingId,
+        chunkKey,
+        damageFrac: 0,
+        hp: maxHp,
+        maxHp,
+      };
+    }
+
+    const state = this.getBuildingState(building);
+    if (state.destroyed || state.hp <= 0) {
+      return {
+        damaged: false,
+        destroyed: true,
+        newlyDestroyed: false,
+        buildingId,
+        chunkKey,
+        damageFrac: 1,
+        hp: 0,
+        maxHp: state.maxHp,
+      };
+    }
+
+    const rawDmg = readFiniteNumber(baseDamage);
+    if (rawDmg === null || rawDmg <= 0) {
+      return {
+        damaged: false,
+        destroyed: false,
+        newlyDestroyed: false,
+        buildingId,
+        chunkKey,
+        damageFrac: state.damageFrac,
+        hp: state.hp,
+        maxHp: state.maxHp,
+      };
+    }
+
+    const level = clamp(
+      this.options.buildingDestructionLevel ?? BUILDING_DESTRUCTION_BOUNDS.default,
+      BUILDING_DESTRUCTION_BOUNDS.min,
+      BUILDING_DESTRUCTION_BOUNDS.max
+    );
+    const nextHp = Math.max(0, state.hp - rawDmg * level);
+    const destroyed = nextHp <= 0;
+    const damageFrac = clamp(1 - nextHp / state.maxHp, 0, 1);
+
+    const prevSaved = this.buildingStates.get(buildingId);
+    this.buildingStates.set(buildingId, {
+      hp: nextHp,
+      maxHp: state.maxHp,
+      damageFrac,
+      destroyed,
+      lastDamageTime: this.time,
+      lastImpactPos: impactPos
+        ? { x: Number(impactPos.x) || 0, y: Number(impactPos.y) || 0, z: Number(impactPos.z) || 0 }
+        : prevSaved?.lastImpactPos || null,
+    });
+
+    this.buildingVersion++;
+    if (chunkKey) {
+      this.chunkBuildingVersions.set(chunkKey, (this.chunkBuildingVersions.get(chunkKey) || 0) + 1);
+      this.dirtyBuildingChunkKeys.add(chunkKey);
+    }
+
+    return {
+      damaged: true,
+      destroyed,
+      newlyDestroyed: destroyed,
+      buildingId,
+      chunkKey,
+      damageFrac,
+      hp: nextHp,
+      maxHp: state.maxHp,
+      building,
+    };
+  }
+
+  damageBuildingsInRadius(x, y, z, radius, power, opts = {}) {
+    if (!this.options?.destructibleBuildingsEnabled) return [];
+    const r = Math.max(0, readFiniteNumber(radius) ?? 0);
+    const basePower = readFiniteNumber(power);
+    if (r <= 0 || basePower === null || basePower <= 0) return [];
+
+    const ex = Number(x) || 0;
+    const ey = Number.isFinite(Number(y)) ? Number(y) : 0;
+    const ez = Number(z) || 0;
+    const chunkRadius = clamp(Math.ceil((r + 30) / CHUNK_SIZE), 1, 8);
+    const nearby = this._getNearbyChunks(ex, ez, chunkRadius);
+    const rSq = r * r;
+    const results = [];
+
+    for (let c = 0; c < nearby.length; c++) {
+      const buildings = nearby[c].buildings;
+      for (let i = 0; i < buildings.length; i++) {
+        const b = buildings[i];
+        const qx = clamp(ex, b.minX, b.maxX);
+        const qz = clamp(ez, b.minZ, b.maxZ);
+        const dx = ex - qx;
+        const dz = ez - qz;
+        const qy = opts?.ignoreHeight ? ey : clamp(ey, 0, b.height);
+        const dy = opts?.ignoreHeight ? 0 : ey - qy;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq > rSq) continue;
+
+        const dist = Math.sqrt(distSq);
+        const falloff = opts?.uniformDamage ? 1.0 : Math.max(0.25, 1 - (dist / (r + 1e-6)) * 0.75);
+        const res = this.damageBuilding(b, basePower * falloff, { x: qx, y: qy, z: qz });
+        if (res.damaged) {
+          results.push(res);
+        }
+      }
+    }
+    return results;
+  }
+
   resolveBuildingCollision(entity) {
     const r = Math.max(0.4, entity.radius || 1.8);
     const ey = entity.y || 0;
@@ -1475,6 +1761,9 @@ export class World {
         const b = buildings[i];
         // Entities flying higher than the building roof sail cleanly over!
         if (ey > b.height) continue;
+        if (this.options?.destructibleBuildingsEnabled && this.getBuildingState(b).destroyed) {
+          continue;
+        }
 
         const qx = clamp(entity.x, b.minX, b.maxX);
         const qz = clamp(entity.z, b.minZ, b.maxZ);
