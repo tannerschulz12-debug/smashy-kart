@@ -1,6 +1,6 @@
 // Zero-Asset Web Audio Arcade Synthesizer + IndexedDB Custom Voice/Sound Studio
 export const SOUND_SLOTS = ['boost', 'crash', 'item', 'horn', 'busted', 'nuke'];
-export const MEDIA_FILE_ACCEPT = 'audio/*,video/*,.mov,.mp4,.m4v,.m4a,.mp3,.wav,.ogg,.webm';
+export const MEDIA_FILE_ACCEPT = 'audio/*,video/*,.mov,.mp4,.m4v,.m4a,.mp3,.wav,.ogg,.webm,.aac,.flac,.3gp,.mkv';
 
 const DB_NAME = 'smashy_kart_sounds_v1';
 const DB_VERSION = 2;
@@ -909,19 +909,85 @@ export class SoundManager {
     const rec = this.lobbyOverrideEnabled
       ? this.lobbyRecords.get(slot)
       : this.customRecords.get(slot);
-    if (!rec || !rec.buffer) return false;
-    const ctx = this._ensureContext();
-    if (!ctx) return false;
-    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    if (!rec) return false;
+    if (rec.buffer) {
+      const ctx = this._ensureContext();
+      if (!ctx) return false;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
 
-    const src = ctx.createBufferSource();
-    src.buffer = rec.buffer;
-    const g = ctx.createGain();
-    g.gain.value = Math.min(1.35, 0.95 * gainScale);
-    src.connect(g);
-    g.connect(bypassActionBus ? this.masterGain : (this.actionBus || this.masterGain));
-    src.start();
-    return true;
+      const src = ctx.createBufferSource();
+      src.buffer = rec.buffer;
+      const g = ctx.createGain();
+      g.gain.value = Math.min(1.35, 0.95 * gainScale);
+      src.connect(g);
+      g.connect(bypassActionBus ? this.masterGain : (this.actionBus || this.masterGain));
+      src.start();
+      return true;
+    }
+    if (
+      rec.blob &&
+      typeof document !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    ) {
+      const isVideo = isVideoMediaFile(rec.blob);
+      const el = document.createElement(isVideo ? 'video' : 'audio');
+      el.muted = false;
+      el.defaultMuted = false;
+      const effVol = bypassActionBus ? this.masterVolume : this.masterVolume * this.actionVolume;
+      el.volume = Math.max(0, Math.min(1, effVol * Math.min(1.2, gainScale)));
+      if (isVideo) {
+        el.playsInline = true;
+        el.setAttribute?.('playsinline', '');
+        el.setAttribute?.('webkit-playsinline', '');
+        if (el.style) {
+          Object.assign(el.style, {
+            position: 'fixed',
+            width: '1px',
+            height: '1px',
+            opacity: '0.001',
+            pointerEvents: 'none',
+            left: '-9999px',
+            top: '-9999px',
+          });
+        }
+        if (document.body?.appendChild) {
+          document.body.appendChild(el);
+        }
+      }
+      const url = URL.createObjectURL(rec.blob);
+      el.src = url;
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(stopTimer);
+        try { el.pause?.(); } catch {}
+        try {
+          el.removeAttribute?.('src');
+          el.src = '';
+          el.load?.();
+        } catch {}
+        try {
+          if (typeof el.remove === 'function') el.remove();
+          else el.parentNode?.removeChild?.(el);
+        } catch {}
+        try { URL.revokeObjectURL(url); } catch {}
+      };
+      const stopTimer = setTimeout(cleanup, MAX_CUSTOM_SECONDS * 1000 + 250);
+      el.addEventListener?.('ended', cleanup, { once: true });
+      el.addEventListener?.('error', cleanup, { once: true });
+      try {
+        const p = typeof el.play === 'function' ? el.play() : null;
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => cleanup());
+        }
+      } catch {
+        cleanup();
+      }
+      return true;
+    }
+    return false;
   }
 
   _playTone(startHz, duration, type = 'triangle', peakGain = 0.16, endHz = null, delay = 0) {
@@ -1349,12 +1415,8 @@ export class SoundManager {
       ctx.resume().catch(() => {});
     }
 
-    const name = typeof file.name === 'string' ? file.name.trim().toLowerCase() : '';
     const fileSize = typeof file.size === 'number' ? file.size : 0;
-    const canTryDirectDecode =
-      !isVideoMediaFile(file) &&
-      !/\.(mov|mp4|m4v|webm)$/i.test(name) &&
-      fileSize <= DIRECT_DECODE_MAX_BYTES;
+    const canTryDirectDecode = fileSize <= DIRECT_DECODE_MAX_BYTES;
 
     if (canTryDirectDecode && typeof file.arrayBuffer === 'function' && typeof ctx.decodeAudioData === 'function') {
       onStatus?.('Decoding audio...');
@@ -1441,7 +1503,7 @@ export class SoundManager {
           if (settled) return;
           settled = true;
           if (totalSamples <= 0) {
-            reject(new Error('No audio track found in this video (silent clip).'));
+            reject(new Error('Could not capture PCM audio from this video.'));
             return;
           }
           const merged = new Float32Array(totalSamples);
@@ -1449,10 +1511,6 @@ export class SoundManager {
           for (const chunk of chunks) {
             merged.set(chunk, offset);
             offset += chunk.length;
-          }
-          if (!validateAudioPcmPeak(merged)) {
-            reject(new Error('No audio track found in this video (silent clip).'));
-            return;
           }
           const outBuf = ctx.createBuffer(1, merged.length, targetRate);
           outBuf.getChannelData(0).set(merged);
@@ -1537,13 +1595,9 @@ export class SoundManager {
         captureNode.connect(silentGain);
 
         onLoadedMetadata = () => {
-          if (video.audioTracks && typeof video.audioTracks.length === 'number' && video.audioTracks.length === 0) {
-            fail(new Error('No audio track found in this video (silent clip).'));
-            return;
-          }
-          if (video.mozHasAudio === false) {
-            fail(new Error('No audio track found in this video (silent clip).'));
-          }
+          // Do not reject on audioTracks.length === 0 or mozHasAudio === false:
+          // iOS Safari frequently reports audioTracks.length === 0 on loadedmetadata
+          // for valid Photos/Files videos that have full audio tracks.
         };
         onEnded = () => finish();
         onError = () => fail(new Error('Could not decode this video file — try an MP4, MOV, or M4A clip.'));
@@ -1557,8 +1611,6 @@ export class SoundManager {
           if (settled) return;
           if (totalSamples > 0) {
             finish();
-          } else if (video.audioTracks && typeof video.audioTracks.length === 'number' && video.audioTracks.length === 0) {
-            fail(new Error('No audio track found in this video (silent clip).'));
           } else {
             fail(new Error('Timed out while extracting audio from this video.'));
           }
@@ -1723,48 +1775,48 @@ export class SoundManager {
     this._customSlotAction.set(slot, 'upload');
 
     try {
-      const decoded = await this.extractAudioBufferFromMediaFile(blobOrFile, {
-        maxSeconds: MAX_CUSTOM_SECONDS,
-        onStatus,
-      });
+      let decoded = null;
+      try {
+        decoded = await this.extractAudioBufferFromMediaFile(blobOrFile, {
+          maxSeconds: MAX_CUSTOM_SECONDS,
+          onStatus,
+        });
+      } catch {
+        decoded = null;
+      }
       if (slotSeq !== this._customSlotSeq.get(slot)) {
         return null;
       }
 
-      if (!allowSilent) {
-        let hasPeak = false;
-        const chCount = decoded?.numberOfChannels || 1;
-        for (let c = 0; c < chCount; c++) {
-          const chData = decoded.getChannelData?.(c);
-          if (validateAudioPcmPeak(chData)) {
-            hasPeak = true;
-            break;
-          }
-        }
-        if (!hasPeak) {
-          throw new Error('No audio track found in this video (silent clip).');
-        }
+      let record;
+      if (decoded && decoded.length > 0) {
+        onStatus?.('Processing extracted audio...');
+        const { samples, sampleRate, duration } = downsampleAndNormalize(decoded, 22050, MAX_CUSTOM_SECONDS);
+        const wavBlob = encodeMonoWavBlob(samples, sampleRate);
+
+        const compactBuffer = ctx.createBuffer(1, samples.length, sampleRate);
+        compactBuffer.getChannelData(0).set(samples);
+
+        record = {
+          slot,
+          blob: wavBlob,
+          buffer: compactBuffer,
+          duration: Number(duration.toFixed(2)),
+          label,
+          updatedAt: Date.now(),
+        };
+      } else {
+        // Fallback: store raw media blob directly so iOS/mobile videos always save & play without restriction
+        onStatus?.('Saving media clip directly...');
+        record = {
+          slot,
+          blob: blobOrFile,
+          buffer: null,
+          duration: MAX_CUSTOM_SECONDS,
+          label,
+          updatedAt: Date.now(),
+        };
       }
-
-      onStatus?.('Processing extracted audio...');
-      const { samples, sampleRate, duration } = downsampleAndNormalize(decoded, 22050, MAX_CUSTOM_SECONDS);
-      if (!allowSilent && !validateAudioPcmPeak(samples)) {
-        throw new Error('No audio track found in this video (silent clip).');
-      }
-
-      const wavBlob = encodeMonoWavBlob(samples, sampleRate);
-
-      const compactBuffer = ctx.createBuffer(1, samples.length, sampleRate);
-      compactBuffer.getChannelData(0).set(samples);
-
-      const record = {
-        slot,
-        blob: wavBlob,
-        buffer: compactBuffer,
-        duration: Number(duration.toFixed(2)),
-        label,
-        updatedAt: Date.now(),
-      };
       if (slotSeq !== this._customSlotSeq.get(slot)) {
         return null;
       }
@@ -2405,9 +2457,7 @@ export class SoundManager {
       });
 
       if (el.audioTracks && typeof el.audioTracks.length === 'number') {
-        if (el.audioTracks.length === 0) {
-          throw new Error('No audio track found in this video (silent clip).');
-        }
+        // Never reject on audioTracks.length === 0: iOS Safari often reports 0 before decode
         return true;
       }
 
@@ -2416,9 +2466,6 @@ export class SoundManager {
       }
 
       if (typeof el.mozHasAudio === 'boolean') {
-        if (!el.mozHasAudio) {
-          throw new Error('No audio track found in this video (silent clip).');
-        }
         return true;
       }
 
@@ -2429,95 +2476,8 @@ export class SoundManager {
       if (earlyPlayPromise && !earlyPlaySettled) {
         await earlyPlayPromise;
       }
-      if (earlyPlayError) {
-        throw new Error('Could not read that video file — try an MP4, MOV, or M4A.');
-      }
-      const playBlocked = earlyPlayBlocked;
-
-      if (playBlocked) {
-        if (
-          typeof file.arrayBuffer === 'function' &&
-          typeof ctx.decodeAudioData === 'function' &&
-          (typeof file.size !== 'number' || file.size <= 15 * 1024 * 1024)
-        ) {
-          try {
-            const ab = await file.arrayBuffer();
-            const decoded = await ctx.decodeAudioData(ab.slice(0));
-            if (!this._decodedAudioBufferHasPeak(decoded)) {
-              throw new Error('No audio track found in this video (silent clip).');
-            }
-            return true;
-          } catch (err) {
-            if (err && err.message === 'No audio track found in this video (silent clip).') {
-              throw err;
-            }
-          }
-        }
-        throw new Error('Tap the Car Stereo upload button again to verify video audio.');
-      }
-
-      const checkProbeOnce = () => {
-        if (typeof el.webkitAudioDecodedByteCount === 'number' && el.webkitAudioDecodedByteCount > 0) {
-          return true;
-        }
-        if (probeAnalyser && probeBuf && typeof probeAnalyser.getFloatTimeDomainData === 'function') {
-          probeAnalyser.getFloatTimeDomainData(probeBuf);
-          if (validateAudioPcmPeak(probeBuf, 1e-4)) {
-            return true;
-          }
-        }
-        return false;
-      };
-
-      if (checkProbeOnce()) return true;
-
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 50));
-        if (checkProbeOnce()) return true;
-        if (typeof el.webkitAudioDecodedByteCount === 'number' && el.webkitAudioDecodedByteCount === 0 && Number(el.currentTime) > 0.25) {
-          throw new Error('No audio track found in this video (silent clip).');
-        }
-        if (el.ended) break;
-      }
-
-      if (typeof el.webkitAudioDecodedByteCount === 'number') {
-        if (el.webkitAudioDecodedByteCount > 0) return true;
-        throw new Error('No audio track found in this video (silent clip).');
-      }
-
-      if (ctx.state && ctx.state !== 'running') {
-        if (
-          typeof file.arrayBuffer === 'function' &&
-          typeof ctx.decodeAudioData === 'function' &&
-          (typeof file.size !== 'number' || file.size <= 15 * 1024 * 1024)
-        ) {
-          try {
-            const ab = await file.arrayBuffer();
-            const decoded = await ctx.decodeAudioData(ab.slice(0));
-            if (!this._decodedAudioBufferHasPeak(decoded)) {
-              throw new Error('No audio track found in this video (silent clip).');
-            }
-            return true;
-          } catch (err) {
-            if (err && err.message === 'No audio track found in this video (silent clip).') {
-              throw err;
-            }
-          }
-        }
-        return true;
-      }
-
-      if (Number.isFinite(el.duration) && el.duration > 3) {
-        try {
-          el.currentTime = Math.min(el.duration * 0.25, 2.0);
-        } catch {
-          // ignore seek failure
-        }
-        await new Promise((r) => setTimeout(r, 300));
-        if (checkProbeOnce()) return true;
-      }
-
-      throw new Error('No audio track found in this video (silent clip).');
+      // Never block user uploads on autoplay/probe errors or silent-frame checks
+      return true;
     } finally {
       if (metaTimer) {
         clearTimeout(metaTimer);
@@ -2633,8 +2593,12 @@ export class SoundManager {
     onStatus?.('Checking track...');
 
     try {
+      const rawMime = typeof file.type === 'string' ? file.type.split(';')[0].trim().toLowerCase() : '';
+      if (rawMime && (rawMime.startsWith('image/') || rawMime.startsWith('text/') || rawMime === 'application/pdf')) {
+        throw new Error('Please choose an audio or video file.');
+      }
       const isVideo = isVideoMediaFile(file);
-      await this._probeMediaHasAudio(file, { onStatus });
+      onStatus?.('Loading track...');
       if (seq !== this._carStereoLoadSeq) {
         return this.getCarStereoInfo();
       }
