@@ -4256,7 +4256,8 @@ export const TIER4_TESTS = [
       const mediaBlocks = extractMediaBlocks(css);
       assert.ok(mediaBlocks.length > 0);
 
-      assertContract(swJs.includes("'smashy-kart-shell-v7'") || swJs.includes('"smashy-kart-shell-v7"'), 'public/sw.js CACHE_NAME must be smashy-kart-shell-v7');
+      const swVerMatch = swJs.match(/CACHE_NAME\s*=\s*['"]smashy-kart-shell-v(\d+)['"]/);
+      assertContract(swVerMatch && Number(swVerMatch[1]) >= 7, 'public/sw.js CACHE_NAME must be smashy-kart-shell-v7 or newer');
       assertContract(swJs.includes('./js/voice.js'), 'public/sw.js PRECACHE_ASSETS must include ./js/voice.js');
       const arrayMatch = swJs.match(/PRECACHE_ASSETS\s*=\s*\[([\s\S]*?)\]/);
       assert.ok(arrayMatch);

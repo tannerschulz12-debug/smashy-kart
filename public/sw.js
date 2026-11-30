@@ -1,6 +1,6 @@
 // Smashy Kart Network-First PWA Service Worker
 // Enables instant native Home Screen install while ALWAYS preferring fresh network updates when online!
-const CACHE_NAME = 'smashy-kart-shell-v7';
+const CACHE_NAME = 'smashy-kart-shell-v8';
 const PRECACHE_ASSETS = [
   './',
   './index.html',

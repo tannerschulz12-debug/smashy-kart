@@ -4470,6 +4470,120 @@ body.editing-hud-layout .hud-widget.active-widget {
   background: rgba(239, 68, 68, 0.16);
 }
 
+.editor-panel .editor-tabs.two-tabs {
+  display: none;
+}
+
+.editor-panel .editor-footer:not(.lobby-footer) {
+  display: none;
+}
+
+@media (min-width: 600px) {
+  .editor-header {
+    flex-direction: row;
+    align-items: center;
+    padding: 8px 14px;
+    gap: 10px;
+  }
+  .editor-header-top {
+    display: contents;
+  }
+  .editor-header-top h2 {
+    order: 1;
+    font-size: 15.5px;
+    margin: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 210px;
+  }
+  .editor-nav-pills {
+    order: 2;
+    flex: 1 1 auto;
+    justify-content: center;
+    padding-bottom: 0;
+  }
+  .editor-header-top .close-modal-btn {
+    order: 3;
+    flex-shrink: 0;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+}
+
+@media (max-height: 540px) {
+  .modal-backdrop {
+    padding: 4px 8px;
+  }
+  .modal-panel,
+  .modal-panel.editor-panel {
+    max-height: 97dvh;
+    border-radius: 14px;
+  }
+  .modal-panel:not(.editor-panel) {
+    padding: 10px 12px;
+  }
+  .modal-header:not(.editor-header) {
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+  }
+  .modal-header:not(.editor-header) h2 {
+    font-size: 16px;
+  }
+  .editor-header {
+    padding: 6px 12px;
+    gap: 8px;
+  }
+  .editor-nav-pill {
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+  .editor-body {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .editor-card,
+  .settings-card {
+    padding: 9px 11px;
+    gap: 6px;
+    border-radius: 11px;
+  }
+  .editor-card .card-helper {
+    display: none;
+  }
+  .settings-tabs {
+    padding: 3px;
+    margin-bottom: 7px;
+  }
+  .settings-tab {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  .editor-footer.lobby-footer {
+    padding: 6px 12px;
+  }
+  .slider-row {
+    gap: 3px;
+  }
+  .switch-row {
+    padding: 6px 9px;
+    gap: 8px;
+  }
+  .seg-btn {
+    padding: 6px 8px;
+    font-size: 12.5px;
+  }
+}
+
+@media (max-height: 460px) and (min-width: 560px) {
+  .editor-header-top h2 {
+    display: none;
+  }
+  .editor-nav-pills {
+    justify-content: flex-start;
+  }
+}
+
 @media (max-width: 480px) {
   .editor-header {
     padding: 10px 12px 8px;
