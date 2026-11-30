@@ -1522,7 +1522,7 @@ async function runAllChecks() {
     assert.equal(iconRes.status, 200, 'icon-180.png must serve 200 OK');
     const swRes = await httpGet(`http://127.0.0.1:${port}/sw.js`);
     assert.equal(swRes.status, 200, 'sw.js must serve 200 OK');
-    assert.ok(swRes.body.includes("CACHE_NAME = 'smashy-kart-shell-v8'"), 'sw.js CACHE_NAME must be bumped to smashy-kart-shell-v8');
+    assert.ok(swRes.body.includes("CACHE_NAME = 'smashy-kart-shell-v9'"), 'sw.js CACHE_NAME must be bumped to smashy-kart-shell-v9');
     assert.equal(swRes.body.includes('smashy-kart-shell-v6'), false, 'sw.js must not reference stale v6 cache');
     assert.equal(swRes.body.includes('smashy-kart-shell-v5'), false, 'sw.js must not reference stale v5 cache');
     assert.ok(swRes.body.includes('./js/voice.js'), 'sw.js PRECACHE_ASSETS must include ./js/voice.js');

@@ -793,6 +793,7 @@ class SmashyKartApp {
       el.addEventListener('lostpointercapture', release);
     };
 
+    this._bindHoldHudControl = bindHoldControl;
     bindHoldControl(leftZone, this.leftZoneTouches, false);
     bindHoldControl(rightZone, this.rightZoneTouches, false);
     bindHoldControl(leftPadBtn, this.leftBtnPointers, true);
@@ -1102,11 +1103,170 @@ class SmashyKartApp {
     );
   }
 
+  _getBaseHudWidgetId(wid) {
+    if (typeof wid !== 'string') return '';
+    const m = /^([a-zA-Z]+)__dup\d+$/.exec(wid);
+    return m ? m[1] : wid;
+  }
+
+  _isDuplicateHudWidget(wid) {
+    return typeof wid === 'string' && /__dup\d+$/.test(wid);
+  }
+
+  _syncDuplicateHudWidgets() {
+    const touchRoot = document.getElementById('touch-controls');
+    if (!touchRoot || !this.settings?.hudLayout) return;
+    const layout = this.settings.hudLayout;
+
+    // Remove DOM clones no longer present in hudLayout
+    touchRoot.querySelectorAll('[data-hud-dup="true"]').forEach((el) => {
+      const wid = el.dataset.hudWidget;
+      if (!wid || !Object.hasOwn(layout, wid)) {
+        el.remove();
+      }
+    });
+
+    // Create missing DOM clones for duplicate buttons
+    for (const [wid, cfg] of Object.entries(layout)) {
+      if (!this._isDuplicateHudWidget(wid)) continue;
+      if (touchRoot.querySelector(`[data-hud-widget="${wid}"]`)) continue;
+      const base = cfg?.baseWidget || this._getBaseHudWidgetId(wid);
+      const srcEl = touchRoot.querySelector(`[data-hud-widget="${base}"]:not([data-hud-dup="true"])`);
+      if (!srcEl) continue;
+
+      const cloneEl = srcEl.cloneNode(true);
+      cloneEl.removeAttribute('id');
+      cloneEl.querySelectorAll('[id]').forEach((child) => child.removeAttribute('id'));
+      cloneEl.dataset.hudWidget = wid;
+      cloneEl.dataset.hudBase = base;
+      cloneEl.dataset.hudDup = 'true';
+      cloneEl.dataset.hudLabel = `${HUD_WIDGET_LABELS[base] || base} (Copy)`;
+      touchRoot.appendChild(cloneEl);
+
+      this._attachHudWidgetDrag?.(cloneEl);
+      this._bindDuplicateHudAction(cloneEl, base);
+    }
+    this._mirrorDuplicateHudButtons();
+  }
+
+  _bindDuplicateHudAction(cloneEl, base) {
+    const btn = cloneEl.querySelector('button');
+    if (!btn) return;
+    if (base === 'steerLeft' && this._bindHoldHudControl) {
+      this._bindHoldHudControl(btn, this.leftBtnPointers, true);
+    } else if (base === 'steerRight' && this._bindHoldHudControl) {
+      this._bindHoldHudControl(btn, this.rightBtnPointers, true);
+    } else if (base === 'brake' && this._bindHoldHudControl) {
+      this._bindHoldHudControl(btn, this.brakePointers, true);
+    } else if (base === 'gas' && this._bindHoldHudControl) {
+      this._bindHoldHudControl(btn, this.gasPointers, true);
+    } else if (base === 'useItem') {
+      let ptrActive = false;
+      let lastPtrMs = 0;
+      const fireTap = () => {
+        this.touchUseItemQueueCount = (this.touchUseItemQueueCount || 0) + 1;
+        this.touchUseItemQueued = true;
+      };
+      btn.addEventListener('pointerdown', (e) => {
+        if (this.editingHudLayout) return;
+        e.preventDefault();
+        e.stopPropagation();
+        ptrActive = true;
+        lastPtrMs = performance.now();
+        fireTap();
+      });
+      btn.addEventListener('pointercancel', () => {
+        ptrActive = false;
+        lastPtrMs = 0;
+      });
+      btn.addEventListener('click', (e) => {
+        if (this.editingHudLayout) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const fromPtr = e.detail > 0 && (ptrActive || performance.now() - lastPtrMs < 450);
+        ptrActive = false;
+        lastPtrMs = 0;
+        if (fromPtr) return;
+        fireTap();
+      });
+    } else if (base === 'horn') {
+      btn.addEventListener('pointerdown', (e) => {
+        if (this.editingHudLayout) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.touchHornQueued = true;
+      });
+    } else if (base === 'voiceMute' && typeof this._bindVoiceActionButton === 'function') {
+      this._bindVoiceActionButton(btn, this.voiceHudPointers);
+    } else if (base === 'carRadio') {
+      btn.addEventListener('pointerdown', (e) => {
+        if (this.editingHudLayout) return;
+        e.stopPropagation();
+      });
+      btn.addEventListener('click', (e) => {
+        if (this.editingHudLayout) return;
+        e.preventDefault();
+        e.stopPropagation();
+        document.getElementById('btn-hud-car-radio')?.click();
+      });
+    }
+  }
+
+  _mirrorDuplicateHudButtons(onlyBase = null) {
+    const touchRoot = document.getElementById('touch-controls');
+    if (!touchRoot) return;
+    const dups = touchRoot.querySelectorAll('[data-hud-dup="true"]');
+    if (dups.length === 0) return;
+
+    const srcUseBtn = document.getElementById('btn-use-item');
+    const srcUseIcon = document.getElementById('btn-use-item-icon');
+    const srcUseLabel = document.getElementById('btn-use-item-label');
+    const srcUseCharges = document.getElementById('btn-use-item-charges');
+    const srcVoiceBtn = document.getElementById('btn-hud-voice');
+    const srcVoiceIcon = document.getElementById('hud-voice-icon');
+    const srcVoiceLabel = document.getElementById('hud-voice-label');
+    const srcRadioBtn = document.getElementById('btn-hud-car-radio');
+    const srcRadioIcon = document.getElementById('hud-radio-icon');
+    const srcRadioLabel = document.getElementById('hud-radio-label');
+
+    dups.forEach((cloneEl) => {
+      const base = cloneEl.dataset.hudBase;
+      if (onlyBase && base !== onlyBase) return;
+      const btn = cloneEl.querySelector('button');
+      if (!btn) return;
+      if (base === 'useItem' && srcUseBtn) {
+        btn.className = srcUseBtn.className;
+        const ic = btn.querySelector('.use-icon');
+        const lb = btn.querySelector('.use-label');
+        const ch = btn.querySelector('.use-charges');
+        if (ic && srcUseIcon) ic.textContent = srcUseIcon.textContent;
+        if (lb && srcUseLabel) lb.textContent = srcUseLabel.textContent;
+        if (ch && srcUseCharges) {
+          ch.textContent = srcUseCharges.textContent;
+          ch.className = srcUseCharges.className;
+        }
+      } else if (base === 'voiceMute' && srcVoiceBtn) {
+        btn.className = srcVoiceBtn.className;
+        const ic = btn.querySelector('.hud-voice-icon');
+        const lb = btn.querySelector('.hud-voice-label');
+        if (ic && srcVoiceIcon) ic.textContent = srcVoiceIcon.textContent;
+        if (lb && srcVoiceLabel) lb.textContent = srcVoiceLabel.textContent;
+      } else if (base === 'carRadio' && srcRadioBtn) {
+        btn.className = srcRadioBtn.className;
+        const ic = btn.querySelector('.hud-radio-icon');
+        const lb = btn.querySelector('.hud-radio-label');
+        if (ic && srcRadioIcon) ic.textContent = srcRadioIcon.textContent;
+        if (lb && srcRadioLabel) lb.textContent = srcRadioLabel.textContent;
+      }
+    });
+  }
+
   _applyHudLayout() {
     const s = this.settings;
     if (!s.hudLayout) {
       s.hudLayout = cloneHudLayout(s.hudLayoutPreset || 'thumbs');
     }
+    this._syncDuplicateHudWidgets();
 
     const touchRoot = document.getElementById('touch-controls');
     const splitSteer = document.getElementById('split-steer');
@@ -1131,11 +1291,12 @@ class SmashyKartApp {
     const widgets = document.querySelectorAll('[data-hud-widget]');
     widgets.forEach((el) => {
       const wid = el.dataset.hudWidget;
-      const fallback = HUD_LAYOUT_PRESETS.thumbs[wid] || { xPct: 50, yPct: 80, scale: 1.0, opacity: 0.95 };
+      const base = el.dataset.hudBase || this._getBaseHudWidgetId(wid);
+      const fallback = HUD_LAYOUT_PRESETS.thumbs[base] || { xPct: 50, yPct: 80, scale: 1.0, opacity: 0.95 };
       const cfg = s.hudLayout[wid] || fallback;
       const xPct = clampNum(cfg.xPct, 6, 94, fallback.xPct);
       const yPct = clampNum(cfg.yPct, 8, 93, fallback.yPct);
-      const scale = clampNum(cfg.scale, 0.7, 1.6, fallback.scale);
+      const scale = clampNum(cfg.scale, 0.5, 2.2, fallback.scale);
       const opacity = clampNum(cfg.opacity, 0.4, 1.0, fallback.opacity);
 
       el.style.left = `${xPct.toFixed(1)}%`;
@@ -1144,11 +1305,11 @@ class SmashyKartApp {
       el.style.opacity = String(opacity.toFixed(2));
 
       let shouldHide = false;
-      if (wid === 'joystick') {
+      if (base === 'joystick') {
         shouldHide = s.touchStyle !== 'joystick';
-      } else if (wid === 'steerLeft' || wid === 'steerRight') {
+      } else if (base === 'steerLeft' || base === 'steerRight') {
         shouldHide = s.touchStyle === 'joystick';
-      } else if (wid === 'gas') {
+      } else if (base === 'gas') {
         shouldHide = Boolean(s.autoAccelerate !== false && !this.editingHudLayout);
       }
       el.classList.toggle('hidden', shouldHide);
@@ -1176,13 +1337,18 @@ class SmashyKartApp {
 
   _syncHudEditorInspector() {
     const wid = this.selectedHudWidget || 'brake';
-    const fallback = HUD_LAYOUT_PRESETS.thumbs[wid] || { xPct: 74, yPct: 86, scale: 1.0, opacity: 0.95 };
+    const base = this._getBaseHudWidgetId(wid);
+    const isDup = this._isDuplicateHudWidget(wid);
+    const fallback = HUD_LAYOUT_PRESETS.thumbs[base] || { xPct: 74, yPct: 86, scale: 1.0, opacity: 0.95 };
     const cfg = this.settings.hudLayout?.[wid] || fallback;
 
     const nameEl = document.getElementById('hud-editor-selected-name');
-    if (nameEl) nameEl.textContent = HUD_WIDGET_LABELS[wid] || wid;
+    if (nameEl) {
+      const baseName = HUD_WIDGET_LABELS[base] || base;
+      nameEl.textContent = isDup ? `${baseName} (Copy)` : baseName;
+    }
 
-    const scaleVal = clampNum(cfg.scale, 0.7, 1.6, 1.0);
+    const scaleVal = clampNum(cfg.scale, 0.5, 2.2, 1.0);
     const opVal = clampNum(cfg.opacity, 0.4, 1.0, 0.95);
 
     const scaleRng = document.getElementById('rng-widget-scale');
@@ -1194,6 +1360,15 @@ class SmashyKartApp {
     const opLbl = document.getElementById('val-widget-opacity');
     if (opRng) opRng.value = String(opVal);
     if (opLbl) opLbl.textContent = `${Math.round(opVal * 100)}%`;
+
+    const dupBtn = document.getElementById('btn-hud-editor-duplicate');
+    if (dupBtn) {
+      dupBtn.disabled = base === 'joystick';
+    }
+    const delBtn = document.getElementById('btn-hud-editor-delete');
+    if (delBtn) {
+      delBtn.classList.toggle('hidden', !isDup);
+    }
 
     document.querySelectorAll('#hud-preset-btns [data-hpreset], #settings-hpreset-btns [data-hpreset]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.hpreset === this.settings.hudLayoutPreset);
@@ -1287,12 +1462,12 @@ class SmashyKartApp {
   }
 
   _bindHudLayoutEditor() {
-    const widgets = document.querySelectorAll('[data-hud-widget]');
     let activeDrag = null; // { pointerId, wid, startX, startY, origX, origY }
 
-    widgets.forEach((widgetEl) => {
-      const wid = widgetEl.dataset.hudWidget;
-      if (!wid) return;
+    this._attachHudWidgetDrag = (widgetEl) => {
+      const wid = widgetEl?.dataset?.hudWidget;
+      if (!wid || widgetEl.dataset.dragBound === 'true') return;
+      widgetEl.dataset.dragBound = 'true';
 
       widgetEl.addEventListener(
         'pointerdown',
@@ -1302,8 +1477,9 @@ class SmashyKartApp {
           e.stopPropagation();
           widgetEl.setPointerCapture?.(e.pointerId);
           this.selectedHudWidget = wid;
+          const base = this._getBaseHudWidgetId(wid);
           if (!this.settings.hudLayout[wid]) {
-            this.settings.hudLayout[wid] = { ...(HUD_LAYOUT_PRESETS.thumbs[wid] || { xPct: 50, yPct: 80, scale: 1, opacity: 0.95 }) };
+            this.settings.hudLayout[wid] = { ...(HUD_LAYOUT_PRESETS.thumbs[base] || { xPct: 50, yPct: 80, scale: 1, opacity: 0.95 }) };
           }
           activeDrag = {
             pointerId: e.pointerId,
@@ -1354,6 +1530,10 @@ class SmashyKartApp {
       widgetEl.addEventListener('pointerup', finishDrag, { capture: true });
       widgetEl.addEventListener('pointercancel', finishDrag, { capture: true });
       widgetEl.addEventListener('lostpointercapture', finishDrag, { capture: true });
+    };
+
+    document.querySelectorAll('[data-hud-widget]').forEach((widgetEl) => {
+      this._attachHudWidgetDrag(widgetEl);
     });
 
     document.getElementById('hud-preset-btns')?.addEventListener('click', (e) => {
@@ -1366,7 +1546,7 @@ class SmashyKartApp {
     scaleRng?.addEventListener('input', () => {
       const wid = this.selectedHudWidget || 'brake';
       if (!this.settings.hudLayout[wid]) return;
-      const sc = clampNum(scaleRng.value, 0.7, 1.6, 1.0);
+      const sc = clampNum(scaleRng.value, 0.5, 2.2, 1.0);
       this.settings.hudLayout[wid].scale = Number(sc.toFixed(2));
       this.settings.hudLayoutPreset = 'custom';
       saveSettings(this.settings);
@@ -1386,10 +1566,58 @@ class SmashyKartApp {
       this._syncHudEditorInspector();
     });
 
+    document.getElementById('btn-hud-editor-duplicate')?.addEventListener('click', () => {
+      const sel = this.selectedHudWidget || 'brake';
+      const base = this._getBaseHudWidgetId(sel);
+      if (base === 'joystick') {
+        this._showChaosToast('Select any button (Missile, Brake, Steer, Horn, Radio, Voice) to duplicate!');
+        return;
+      }
+      const existingDups = Object.keys(this.settings.hudLayout || {}).filter((k) => this._isDuplicateHudWidget(k));
+      if (existingDups.length >= 12) {
+        this._showChaosToast('Max 12 duplicate buttons reached — delete one first!');
+        return;
+      }
+      let nextIdx = 1;
+      while (Object.hasOwn(this.settings.hudLayout, `${base}__dup${nextIdx}`)) nextIdx++;
+      const newWid = `${base}__dup${nextIdx}`;
+      const srcCfg = this.settings.hudLayout[sel] || HUD_LAYOUT_PRESETS.thumbs[base] || { xPct: 50, yPct: 70, scale: 1.0, opacity: 0.95 };
+      const offsetX = srcCfg.xPct > 78 ? -11 : 11;
+      const offsetY = srcCfg.yPct > 80 ? -12 : 10;
+      this.settings.hudLayout[newWid] = {
+        baseWidget: base,
+        xPct: Number(clampNum(srcCfg.xPct + offsetX, 8, 92, 50).toFixed(1)),
+        yPct: Number(clampNum(srcCfg.yPct + offsetY, 12, 90, 65).toFixed(1)),
+        scale: clampNum(srcCfg.scale, 0.5, 2.2, 1.0),
+        opacity: clampNum(srcCfg.opacity, 0.4, 1.0, 0.95),
+      };
+      this.selectedHudWidget = newWid;
+      this.settings.hudLayoutPreset = 'custom';
+      saveSettings(this.settings);
+      this._applyHudLayout();
+      this._syncHudEditorInspector();
+      this._showChaosToast(`⧉ Duplicated ${HUD_WIDGET_LABELS[base] || base}! Drag & resize it anywhere.`);
+    });
+
+    document.getElementById('btn-hud-editor-delete')?.addEventListener('click', () => {
+      const sel = this.selectedHudWidget;
+      if (!this._isDuplicateHudWidget(sel)) return;
+      const base = this._getBaseHudWidgetId(sel);
+      delete this.settings.hudLayout[sel];
+      this.selectedHudWidget = base;
+      saveSettings(this.settings);
+      this._applyHudLayout();
+      this._syncHudEditorInspector();
+      this._showChaosToast('🗑 Duplicate button removed!');
+    });
+
     document.getElementById('btn-hud-editor-reset')?.addEventListener('click', () => {
       const targetPreset = ['thumbs', 'claw', 'lefty'].includes(this.settings.hudLayoutPreset)
         ? this.settings.hudLayoutPreset
         : 'thumbs';
+      if (this._isDuplicateHudWidget(this.selectedHudWidget)) {
+        this.selectedHudWidget = this._getBaseHudWidgetId(this.selectedHudWidget);
+      }
       this._applyHudPreset(targetPreset, false);
       this._showChaosToast('↺ HUD layout reset!');
     });
@@ -6600,6 +6828,7 @@ class SmashyKartApp {
         useLabel.textContent = 'ITEM';
         useCharges.classList.add('hidden');
       }
+      this._mirrorDuplicateHudButtons('useItem');
     }
 
     // Tactical Nuke Tap-to-Target Hint Overlay
@@ -7803,6 +8032,8 @@ class SmashyKartApp {
     }
 
     // 3. Spectator Bar Voice & Radio Buttons
+    this._mirrorDuplicateHudButtons('voiceMute');
+    this._mirrorDuplicateHudButtons('carRadio');
     const specVoiceBtn = document.getElementById('btn-spectate-voice');
     if (specVoiceBtn) {
       specVoiceBtn.textContent = !snap.joined

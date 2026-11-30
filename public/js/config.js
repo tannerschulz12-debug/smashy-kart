@@ -469,8 +469,8 @@ export const HUD_LAYOUT_PRESETS = {
     gas:        { xPct: 89, yPct: 86, scale: 1.0, opacity: 0.95 },
     useItem:    { xPct: 88, yPct: 65, scale: 1.0, opacity: 0.98 },
     horn:       { xPct: 62, yPct: 88, scale: 0.95, opacity: 0.9 },
-    voiceMute:  { xPct: 11, yPct: 50, scale: 0.9, opacity: 0.9 },
-    carRadio:   { xPct: 89, yPct: 44, scale: 0.9, opacity: 0.9 },
+    voiceMute:  { xPct: 38, yPct: 88, scale: 0.88, opacity: 0.9 },
+    carRadio:   { xPct: 50, yPct: 88, scale: 0.88, opacity: 0.9 },
   },
   claw: {
     // 4-Finger Claw Setup: Brake on top-left index finger, Item on top-right index finger, thumbs steer below!
@@ -481,8 +481,8 @@ export const HUD_LAYOUT_PRESETS = {
     gas:        { xPct: 74, yPct: 84, scale: 1.0, opacity: 0.95 },
     useItem:    { xPct: 86, yPct: 26, scale: 1.08, opacity: 0.98 },
     horn:       { xPct: 28, yPct: 24, scale: 0.95, opacity: 0.88 },
-    voiceMute:  { xPct: 12, yPct: 54, scale: 0.9, opacity: 0.9 },
-    carRadio:   { xPct: 88, yPct: 54, scale: 0.9, opacity: 0.9 },
+    voiceMute:  { xPct: 38, yPct: 88, scale: 0.88, opacity: 0.9 },
+    carRadio:   { xPct: 50, yPct: 88, scale: 0.88, opacity: 0.9 },
   },
   lefty: {
     // Left-handed action cluster, right-handed steering!
@@ -493,8 +493,8 @@ export const HUD_LAYOUT_PRESETS = {
     gas:        { xPct: 11, yPct: 86, scale: 1.0, opacity: 0.95 },
     useItem:    { xPct: 12, yPct: 65, scale: 1.0, opacity: 0.98 },
     horn:       { xPct: 38, yPct: 88, scale: 0.95, opacity: 0.9 },
-    voiceMute:  { xPct: 89, yPct: 50, scale: 0.9, opacity: 0.9 },
-    carRadio:   { xPct: 12, yPct: 44, scale: 0.9, opacity: 0.9 },
+    voiceMute:  { xPct: 50, yPct: 88, scale: 0.88, opacity: 0.9 },
+    carRadio:   { xPct: 62, yPct: 88, scale: 0.88, opacity: 0.9 },
   },
 };
 
@@ -1479,18 +1479,56 @@ export function sanitizeClientSettings(raw) {
   );
   const mergedHudLayout = {};
   const rawHud = isPlainObject(raw.hudLayout) ? raw.hudLayout : {};
+  const DUPLICATABLE_HUD_WIDGETS = new Set([
+    "steerLeft",
+    "steerRight",
+    "brake",
+    "gas",
+    "useItem",
+    "horn",
+    "voiceMute",
+    "carRadio",
+  ]);
+  const isOldOverlappingDefault = (wid, pos) => {
+    const x = Number(pos?.xPct);
+    const y = Number(pos?.yPct);
+    if (wid === "carRadio") {
+      return (x === 89 && y === 44) || (x === 88 && y === 54) || (x === 12 && y === 44);
+    }
+    if (wid === "voiceMute") {
+      return (x === 11 && y === 50) || (x === 12 && y === 54) || (x === 89 && y === 50);
+    }
+    return false;
+  };
   for (const [wid, defPos] of Object.entries(baseHudLayout)) {
     const savedPos = Object.hasOwn(rawHud, wid) && isPlainObject(rawHud[wid]) ? rawHud[wid] : null;
-    if (savedPos) {
+    if (savedPos && !isOldOverlappingDefault(wid, savedPos)) {
       mergedHudLayout[wid] = {
         xPct: clampRound(savedPos.xPct, 6, 94, defPos.xPct, 2),
         yPct: clampRound(savedPos.yPct, 8, 93, defPos.yPct, 2),
-        scale: clampRound(savedPos.scale, 0.7, 1.6, defPos.scale, 2),
+        scale: clampRound(savedPos.scale, 0.5, 2.2, defPos.scale, 2),
         opacity: clampRound(savedPos.opacity, 0.4, 1.0, defPos.opacity, 2),
       };
     } else {
       mergedHudLayout[wid] = { ...defPos };
     }
+  }
+  let dupCount = 0;
+  for (const [wid, savedPos] of Object.entries(rawHud)) {
+    if (dupCount >= 12) break;
+    if (Object.hasOwn(baseHudLayout, wid) || !isPlainObject(savedPos)) continue;
+    const m = /^([a-zA-Z]+)__dup(\d+)$/.exec(wid);
+    const baseWidget = m ? m[1] : typeof savedPos.baseWidget === "string" ? savedPos.baseWidget : "";
+    if (!m || !DUPLICATABLE_HUD_WIDGETS.has(baseWidget)) continue;
+    const baseDef = baseHudLayout[baseWidget] || { xPct: 50, yPct: 70, scale: 1.0, opacity: 0.95 };
+    mergedHudLayout[wid] = {
+      baseWidget,
+      xPct: clampRound(savedPos.xPct, 6, 94, baseDef.xPct, 2),
+      yPct: clampRound(savedPos.yPct, 8, 93, baseDef.yPct, 2),
+      scale: clampRound(savedPos.scale, 0.5, 2.2, baseDef.scale, 2),
+      opacity: clampRound(savedPos.opacity, 0.4, 1.0, baseDef.opacity, 2),
+    };
+    dupCount++;
   }
 
   const rawKeybinds = cloneKeybinds(isPlainObject(raw.keybinds) ? raw.keybinds : DEFAULT_KEYBINDS);
