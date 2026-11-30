@@ -934,8 +934,12 @@ export class SoundManager {
       const el = document.createElement(isVideo ? 'video' : 'audio');
       el.muted = false;
       el.defaultMuted = false;
-      const effVol = bypassActionBus ? this.masterVolume : this.masterVolume * this.actionVolume;
-      el.volume = Math.max(0, Math.min(1, effVol * Math.min(1.2, gainScale)));
+      const baseVol = Number.isFinite(this.volume) ? this.volume : 0.85;
+      const actVol = Number.isFinite(this.actionVolume) ? this.actionVolume : 1.0;
+      const safeGain = Number.isFinite(gainScale) ? gainScale : 1.0;
+      const effVol = bypassActionBus ? baseVol : baseVol * actVol;
+      const finalVol = effVol * Math.min(1.2, Math.max(0, safeGain));
+      el.volume = Number.isFinite(finalVol) ? Math.max(0, Math.min(1, finalVol)) : 0.85;
       if (isVideo) {
         el.playsInline = true;
         el.setAttribute?.('playsinline', '');

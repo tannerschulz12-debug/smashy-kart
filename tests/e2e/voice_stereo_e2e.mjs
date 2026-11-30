@@ -3352,6 +3352,10 @@ export const TIER2_TESTS = [
         const savedSlot = await sm.uploadAudioFile('horn', iosMov);
         assert.equal(savedSlot?.hasCustom, true, 'Sound Studio must accept iOS video without false no-audio rejection');
         assert.equal(sm.hasCustomSound('horn'), true, 'Sound Studio slot must be saved');
+        // Verify raw-blob fallback playback never assigns non-finite volume
+        const rec = sm.customRecords.get('horn');
+        if (rec) rec.buffer = null;
+        assert.doesNotThrow(() => sm.previewSlot('horn'), 'previewSlot raw-blob fallback must not throw non-finite volume error');
 
         const stereoMeta = await sm.setCarStereoTrack(iosMov);
         assert.equal(stereoMeta?.name, 'iphone_saved.mov', 'Car Stereo must accept iOS video without false no-audio rejection');
