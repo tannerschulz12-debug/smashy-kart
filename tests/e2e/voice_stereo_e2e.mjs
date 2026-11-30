@@ -3341,24 +3341,21 @@ export const TIER2_TESTS = [
     id: 'VS-T2-F6-02',
     tier: 2,
     feature: 'F6',
-    name: 'Silent video upload (no audioTracks or zero PCM) rejects descriptively for uploadAudioFile & setCarStereoTrack',
+    name: 'iOS Safari video upload with empty audioTracks / zero probe PCM is NOT falsely rejected with "no audio"',
     async run() {
       await withMockMediaAudioEnv({ silent: true, audioTracks: [], mozHasAudio: false, pcmAmplitude: 0 }, async () => {
         const sm = new audioMod.SoundManager(0.85);
         assertContract(typeof sm.setCarStereoTrack === 'function', 'SoundManager missing setCarStereoTrack');
         await sm.init();
 
-        const silentMov = makeMockVideoFile({ name: 'silent.mov', type: 'video/quicktime' });
-        await assert.rejects(
-          () => sm.uploadAudioFile('horn', silentMov),
-          (err) => /no audio|silent/i.test(err?.message || ''),
-          'Silent video must reject Sound Studio upload with descriptive message'
-        );
-        await assert.rejects(
-          () => sm.setCarStereoTrack(silentMov),
-          (err) => /no audio|silent/i.test(err?.message || ''),
-          'Silent video must reject Car Stereo track with descriptive message'
-        );
+        const iosMov = makeMockVideoFile({ name: 'iphone_saved.mov', type: 'video/quicktime' });
+        const savedSlot = await sm.uploadAudioFile('horn', iosMov);
+        assert.equal(savedSlot?.hasCustom, true, 'Sound Studio must accept iOS video without false no-audio rejection');
+        assert.equal(sm.hasCustomSound('horn'), true, 'Sound Studio slot must be saved');
+
+        const stereoMeta = await sm.setCarStereoTrack(iosMov);
+        assert.equal(stereoMeta?.name, 'iphone_saved.mov', 'Car Stereo must accept iOS video without false no-audio rejection');
+        assert.equal(Boolean(sm.carStereoRecord?.blob), true, 'Car Stereo track must be saved');
       });
     },
   },
