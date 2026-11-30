@@ -221,7 +221,7 @@
       </div>
 
       <!-- 8. Voice Chat Mic / PTT Widget -->
-      <div id="hud-widget-voiceMute" class="hud-widget" data-hud-widget="voiceMute" data-hud-label="Voice Mic / PTT" style="left: 11%; top: 56%;">
+      <div id="hud-widget-voiceMute" class="hud-widget" data-hud-widget="voiceMute" data-hud-label="Voice Mic / PTT" style="left: 38%; top: 88%;">
         <button id="btn-hud-voice" class="hud-voice-btn" type="button" aria-label="Join Voice or Mute Mic">
           <span id="hud-voice-icon" class="hud-voice-icon" aria-hidden="true">🎙️</span>
           <span id="hud-voice-label" class="hud-voice-label">VOICE</span>
@@ -230,7 +230,7 @@
       </div>
 
       <!-- 9. Car Stereo Radio Toggle Widget -->
-      <div id="hud-widget-carRadio" class="hud-widget" data-hud-widget="carRadio" data-hud-label="Car Radio" style="left: 24%; top: 56%;">
+      <div id="hud-widget-carRadio" class="hud-widget" data-hud-widget="carRadio" data-hud-label="Car Radio" style="left: 50%; top: 88%;">
         <button id="btn-hud-car-radio" class="hud-radio-btn" type="button" aria-label="Toggle Car Stereo Radio">
           <span id="hud-radio-icon" class="hud-radio-icon" aria-hidden="true">📻</span>
           <span id="hud-radio-label" class="hud-radio-label">RADIO</span>
@@ -257,7 +257,7 @@
       <div class="hud-editor-sliders">
         <div class="slider-row compact">
           <label for="rng-widget-scale">Button Size <span id="val-widget-scale">100%</span></label>
-          <input id="rng-widget-scale" type="range" min="0.7" max="1.6" step="0.05" value="1.0" />
+          <input id="rng-widget-scale" type="range" min="0.5" max="2.2" step="0.05" value="1.0" />
         </div>
         <div class="slider-row compact">
           <label for="rng-widget-opacity">Opacity <span id="val-widget-opacity">95%</span></label>
@@ -266,6 +266,8 @@
       </div>
 
       <div class="hud-editor-actions">
+        <button id="btn-hud-editor-duplicate" class="arcade-btn small cyan" type="button">⧉ Duplicate</button>
+        <button id="btn-hud-editor-delete" class="arcade-btn small red hidden" type="button">🗑 Delete Copy</button>
         <button id="btn-hud-editor-reset" class="arcade-btn small dark" type="button">↺ Reset</button>
         <button id="btn-hud-editor-done" class="arcade-btn small gold" type="button">✓ Save Layout</button>
       </div>

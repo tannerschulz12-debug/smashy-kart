@@ -4573,6 +4573,15 @@ body.editing-hud-layout .hud-widget.active-widget {
     padding: 6px 8px;
     font-size: 12.5px;
   }
+  .hud-editor-toolbar {
+    padding: 7px 10px;
+    gap: 5px;
+    max-width: 480px;
+  }
+  .hud-editor-actions {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
 }
 
 @media (max-height: 460px) and (min-width: 560px) {
